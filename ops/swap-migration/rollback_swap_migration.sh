@@ -17,6 +17,7 @@ STAGE_SWAP="/swapfile.nvfolio-rollback-stage"
 STAGE_SIZE_GIB=48
 FINAL_SWAPFILE="/swapfile"
 ORIG_SWAPFILE_GIB=32
+ORIG_SWAPFILE_GIB_EXPLICIT=0
 MIN_MEM_AVAIL_GIB=4
 MAX_HOST_PSI_AVG10="20.0"
 NVME0_PARTUUID="${NVFOLIO_SWAP_PARTUUID:-}"
@@ -51,7 +52,7 @@ while [[ $# -gt 0 ]]; do
         --execute) [[ "$MODE" != "dry-run" ]] || usage_die "--dry-run and --execute are mutually exclusive."; MODE="execute" ;;
         --partuuid) [[ $# -ge 2 ]] || usage_die "--partuuid requires a value."; NVME0_PARTUUID="$2"; shift ;;
         --swapfile) [[ $# -ge 2 ]] || usage_die "--swapfile requires a path."; FINAL_SWAPFILE="$2"; shift ;;
-        --orig-swapfile-gib) [[ $# -ge 2 ]] || usage_die "--orig-swapfile-gib requires an integer."; ORIG_SWAPFILE_GIB="$2"; shift ;;
+        --orig-swapfile-gib) [[ $# -ge 2 ]] || usage_die "--orig-swapfile-gib requires an integer."; ORIG_SWAPFILE_GIB="$2"; ORIG_SWAPFILE_GIB_EXPLICIT=1; shift ;;
         --stage-size-gib) [[ $# -ge 2 ]] || usage_die "--stage-size-gib requires an integer."; STAGE_SIZE_GIB="$2"; shift ;;
         --backup-root) [[ $# -ge 2 ]] || usage_die "--backup-root requires a path."; BACKUP_ROOT="$2"; shift ;;
         --backup-dir) [[ $# -ge 2 ]] || usage_die "--backup-dir requires a path."; BACKUP_DIR="$2"; shift ;;
@@ -202,7 +203,16 @@ pre_zram_wb_timer="$(read_state_env_key "$state_env" PRE_ZRAM_WB_TIMER_ACTIVE 0)
 had_99_zram_conf="$(read_state_env_key "$state_env" HAD_99_ZRAM_CONF "$(_default_backup_present 99-zram.conf /etc/sysctl.d/99-zram.conf)")"
 had_zram_gen_conf="$(read_state_env_key "$state_env" HAD_ZRAM_GENERATOR_CONF "$(_default_backup_present zram-generator.conf /etc/systemd/zram-generator.conf)")"
 pre_zram0_existed="$(read_state_env_key "$state_env" PRE_ZRAM0_EXISTED 1)"
+state_orig_swapfile_gib="$(read_state_env_key "$state_env" ORIG_SWAPFILE_GIB "")"
+pre_vm_swappiness="$(read_state_env_key "$state_env" PRE_VM_SWAPPINESS "")"
+pre_vm_page_cluster="$(read_state_env_key "$state_env" PRE_VM_PAGE_CLUSTER "")"
+pre_vm_compaction="$(read_state_env_key "$state_env" PRE_VM_COMPACTION_PROACTIVENESS "")"
+pre_vm_wm_boost="$(read_state_env_key "$state_env" PRE_VM_WATERMARK_BOOST_FACTOR "")"
+pre_vm_wm_scale="$(read_state_env_key "$state_env" PRE_VM_WATERMARK_SCALE_FACTOR "")"
 validate_state_env_values "$state_env"
+if (( ORIG_SWAPFILE_GIB_EXPLICIT == 0 )) && [[ -n "$state_orig_swapfile_gib" ]]; then
+    ORIG_SWAPFILE_GIB="$state_orig_swapfile_gib"
+fi
 
 if [[ "$MODE" == "execute" ]]; then
     [[ -d "$BACKUP_DIR" ]] || die "backup directory not found: ${BACKUP_DIR}"
@@ -269,8 +279,8 @@ if (( zram_still_attached == 1 )); then
     fi
 else
     if [[ "$MODE" == "dry-run" ]] || is_swap_active "$nvme0_real"; then ensure_headroom_for "$nvme0_real"; fi
-    if [[ "$MODE" == "dry-run" ]] || unit_exists "$NVME0_SWAP_UNIT"; then run_cmd systemctl disable --now "$NVME0_SWAP_UNIT"; fi
     if [[ "$MODE" == "dry-run" ]] || is_swap_active "$nvme0_real"; then run_cmd swapoff -- "$nvme0_real"; fi
+    if [[ "$MODE" == "dry-run" ]] || unit_exists "$NVME0_SWAP_UNIT"; then run_cmd systemctl disable --now "$NVME0_SWAP_UNIT"; fi
     run_cmd rm -f "/etc/systemd/system/${NVME0_SWAP_UNIT}"
     if [[ "$MODE" == "execute" ]]; then
         if is_swap_active "$nvme0_real"; then die "${nvme0_real} still active in /proc/swaps; refusing wipefs."; fi
@@ -306,8 +316,7 @@ cur_sf_bytes=0
 if [[ -f "$FINAL_SWAPFILE" && ! -L "$FINAL_SWAPFILE" ]]; then cur_sf_bytes="$(stat -c %s "$FINAL_SWAPFILE" 2>/dev/null || echo 0)"; fi
 if [[ "$MODE" == "dry-run" ]] || (( cur_sf_bytes != ORIG_SWAPFILE_GIB * 1073741824 )); then
     ensure_headroom_for "$FINAL_SWAPFILE"
-    if unit_exists "$SWAPFILE_UNIT"; then run_cmd systemctl stop "$SWAPFILE_UNIT"; fi
-    safe_swapoff_and_remove "$FINAL_SWAPFILE"
+    safe_swapoff_and_remove "$FINAL_SWAPFILE" "still active in /proc/swaps; refusing rm -f." "$SWAPFILE_UNIT"
     run_cmd fallocate -l "${ORIG_SWAPFILE_GIB}G" "$FINAL_SWAPFILE"
     run_cmd chmod 0600 "$FINAL_SWAPFILE"
     run_cmd mkswap "$FINAL_SWAPFILE"
@@ -365,6 +374,13 @@ else
     if [[ "$MODE" == "dry-run" || -e /etc/sysctl.d/99-zram.conf ]]; then run_cmd rm -f /etc/sysctl.d/99-zram.conf; fi
     run_cmd sysctl --system
 fi
+if [[ -n "$pre_vm_swappiness" ]]; then run_cmd sysctl -w "vm.swappiness=${pre_vm_swappiness}"; fi
+if [[ -n "$pre_vm_page_cluster" ]]; then run_cmd sysctl -w "vm.page-cluster=${pre_vm_page_cluster}"; fi
+if [[ -n "$pre_vm_compaction" ]] && (( ALLOW_DEFAULT_COMPACTION == 1 || 10#$pre_vm_compaction == 0 )); then
+    run_cmd sysctl -w "vm.compaction_proactiveness=${pre_vm_compaction}"
+fi
+if [[ -n "$pre_vm_wm_boost" ]]; then run_cmd sysctl -w "vm.watermark_boost_factor=${pre_vm_wm_boost}"; fi
+if [[ -n "$pre_vm_wm_scale" ]]; then run_cmd sysctl -w "vm.watermark_scale_factor=${pre_vm_wm_scale}"; fi
 verify_compaction_preserved
 if unit_exists earlyoom.service; then run_cmd systemctl try-restart earlyoom.service; fi
 

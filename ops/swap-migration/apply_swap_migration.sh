@@ -178,6 +178,18 @@ pre_swapfile_unit=0; if is_real_non_null_file "/etc/systemd/system/${SWAPFILE_UN
 pre_99_zram_conf=0; if is_real_non_null_file /etc/sysctl.d/99-zram.conf; then pre_99_zram_conf=1; fi
 pre_zram_gen_conf=0; if is_real_non_null_file /etc/systemd/zram-generator.conf; then pre_zram_gen_conf=1; fi
 pre_zram_wb_timer=0; if systemctl is-active --quiet zram-writeback.timer 2>/dev/null; then pre_zram_wb_timer=1; fi
+pre_swapfile_gib=""
+if [[ -f "$FINAL_SWAPFILE" && ! -L "$FINAL_SWAPFILE" ]]; then
+    pre_sf_bytes="$(stat -c %s "$FINAL_SWAPFILE" 2>/dev/null || echo 0)"
+    if (( pre_sf_bytes >= 1073741824 )); then
+        pre_swapfile_gib=$(( (pre_sf_bytes + 536870912) / 1073741824 ))
+    fi
+fi
+pre_vm_swappiness="$(sysctl -n vm.swappiness 2>/dev/null || true)"
+pre_vm_page_cluster="$(sysctl -n vm.page-cluster 2>/dev/null || true)"
+pre_vm_compaction="$compaction"
+pre_vm_wm_boost="$(sysctl -n vm.watermark_boost_factor 2>/dev/null || true)"
+pre_vm_wm_scale="$(sysctl -n vm.watermark_scale_factor 2>/dev/null || true)"
 echo "  zswap params: enabled=${pre_zswap_enabled} compressor=${pre_zswap_compressor:-N/A} zpool=${pre_zswap_zpool:-N/A} max_pool_percent=${pre_zswap_max_pool_pct:-N/A} shrinker=${pre_zswap_shrinker:-N/A} | mthp_64k=${pre_mthp_64k}"
 earlyoom_args=""
 if [[ -r /etc/default/earlyoom ]]; then earlyoom_args="$(grep -E '^EARLYOOM_ARGS=' /etc/default/earlyoom || true)"; fi
@@ -207,6 +219,12 @@ HAD_ZRAM_GENERATOR_CONF=${pre_zram_gen_conf}
 PRE_ZRAM0_EXISTED=${pre_zram0_existed}
 SWAPFILE_UNIT=${SWAPFILE_UNIT}
 SWAPFILE_PATH=${FINAL_SWAPFILE}
+ORIG_SWAPFILE_GIB=${pre_swapfile_gib}
+PRE_VM_SWAPPINESS=${pre_vm_swappiness}
+PRE_VM_PAGE_CLUSTER=${pre_vm_page_cluster}
+PRE_VM_COMPACTION_PROACTIVENESS=${pre_vm_compaction}
+PRE_VM_WATERMARK_BOOST_FACTOR=${pre_vm_wm_boost}
+PRE_VM_WATERMARK_SCALE_FACTOR=${pre_vm_wm_scale}
 EOF
 if [[ ! -L "${BACKUP_ROOT}/original" && ! -e "${BACKUP_ROOT}/original" ]]; then run_cmd ln -s "$(basename "$BACKUP_DIR")" "${BACKUP_ROOT}/original"; fi
 run_cmd ln -sfn "$(basename "$BACKUP_DIR")" "${BACKUP_ROOT}/latest"
@@ -303,6 +321,7 @@ Wants=${NVME0_DEV_UNIT}
 What=${NVME0_DEV}
 Priority=10
 Options=discard
+TimeoutSec=900
 
 [Install]
 WantedBy=swap.target
@@ -314,8 +333,7 @@ run_cmd systemctl enable --now "$NVME0_SWAP_UNIT"
 # --- Stage 5: Expand swapfile (Priority=10, discard) ---
 echo ""; echo "--- Stage 5: Rebuild ${FINAL_SWAPFILE} at ${FINAL_SWAPFILE_GIB} GiB (Priority=10) ---"
 check_evac_headroom "$FINAL_SWAPFILE" 8 $(( STAGE_SIZE_GIB + nvme0_gib )) "$zram0_init_used_kib" "$zram0_init_free_kib"
-if unit_exists "$SWAPFILE_UNIT"; then run_cmd systemctl stop "$SWAPFILE_UNIT"; fi
-safe_swapoff_and_remove "$FINAL_SWAPFILE" "is STILL active in /proc/swaps; refusing to unlink!"
+safe_swapoff_and_remove "$FINAL_SWAPFILE" "is STILL active in /proc/swaps; refusing to unlink!" "$SWAPFILE_UNIT"
 run_cmd fallocate -l "${FINAL_SWAPFILE_GIB}G" "$FINAL_SWAPFILE"
 run_cmd chmod 0600 "$FINAL_SWAPFILE"
 run_cmd mkswap -L swap-nvme1 "$FINAL_SWAPFILE"
@@ -329,6 +347,7 @@ After=zswap-configure.service
 What=${FINAL_SWAPFILE}
 Priority=10
 Options=discard
+TimeoutSec=900
 
 [Install]
 WantedBy=swap.target
