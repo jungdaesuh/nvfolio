@@ -21,7 +21,8 @@
   - `nvfolio_cuda_poll_batch`, `nvfolio_cuda_wait_batch`, `nvfolio_cuda_stream_wait_batch`, `nvfolio_cuda_release_batch`
 - **Managed VRAM Folio Pool (`vram_pool_pages > 0`):**
   - `nvfolio_cuda_pool_warm`, `nvfolio_cuda_pool_prefetch_async`
-  - `nvfolio_cuda_pool_acquire`, `nvfolio_cuda_pool_mark_dirty`, `nvfolio_cuda_pool_release`, `nvfolio_cuda_pool_flush`
+  - `nvfolio_cuda_pool_acquire`, `nvfolio_cuda_pool_mark_dirty`, `nvfolio_cuda_pool_release`, `nvfolio_cuda_pool_release_on_stream`, `nvfolio_cuda_pool_flush`
+  - **Stream-ordering contract:** `nvfolio_cuda_pool_release` tracks per-slot completion on the default CUDA stream (and ordinary blocking streams). Callers launching kernels on non-blocking streams (`cudaStreamNonBlocking`) must either synchronize the stream first or call `nvfolio_cuda_pool_release_on_stream(ctx, page_idx, stream)` so slot reuse and dirty writeback wait on that slot's stream without stalling unrelated slots.
 
 ## Build & Verification
 
