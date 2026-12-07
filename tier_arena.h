@@ -27,6 +27,7 @@ extern "C" {
 #define TIER_ARENA_MAX_SHARDS 8u
 
 typedef struct tier_arena tier_arena_t;
+typedef struct tier_prefetch_batch tier_prefetch_batch_t;
 
 typedef enum {
     TIER_ENGINE_AUTO = 0, /* Wave 2 Bidirectional UFFDIO_MOVE (auto-fallback to COPY) */
@@ -67,7 +68,7 @@ typedef struct {
     uint64_t prefetches_dropped;      /* Staged sentinel expired/reclaimed unused */
     uint64_t ssd_reads;
     uint64_t ssd_writes;
-    uint64_t peak_resident_pages;     /* Sum of per-shard peak resident pages (upper bound on simultaneous peak) */
+    uint64_t peak_resident_pages;     /* Simultaneous peak resident pages across all active shards */
     uint64_t current_resident_pages;
     uint64_t io_errors;
     predictor_stats_t pred_stats;
@@ -88,6 +89,7 @@ typedef struct {
     uint32_t uffd_user_mode_only;     /* 1 if userfaultfd fell back to UFFD_USER_MODE_ONLY */
     uint64_t rescue_heap_spills;      /* Dirty folios spilled to out-of-band aligned heap rescue */
     uint64_t rescue_heap_installs;    /* Demand installs satisfied directly from FL_RESCUE_HEAP */
+    uint64_t rebalance_transfers;     /* Multi-shard dynamic L1 page-budget credits transferred */
 } tier_arena_stats_t; /* Appended fields preserve v1 offsets; out-of-tree callers must recompile against this header. */
 
 /* Runtime dependencies & Fork / MADV_DONTNEED contracts (M2 / F1 / M-1 / R4):
@@ -133,6 +135,41 @@ void tier_arena_reset_stats(tier_arena_t *arena);
 int tier_arena_evict_all(tier_arena_t *arena);
 
 void tier_arena_get_stats(tier_arena_t *arena, tier_arena_stats_t *out_stats);
+
+/* Submit an async explicit prefetch batch for page_indices[0..count-1] without blocking on I/O.
+ * Validates all indices (< num_pages) upfront, deduplicates repeats, and works in MOVE & COPY.
+ * If out_batch != NULL, returns a refcounted handle to poll/wait/release; if NULL, fire-and-forget.
+ * Returns 0 on success or negative -errno (-EINVAL, -ENOMEM, -ECANCELED). */
+int tier_arena_prefetch_batch(tier_arena_t *a,
+                              const uint64_t *page_indices,
+                              size_t count,
+                              tier_prefetch_batch_t **out_batch);
+
+/* Non-blocking batch completion query: returns 1 if done with status 0, 0 if still running,
+ * or negative -errno (batch error status or -EINVAL on invalid arguments). */
+int tier_arena_poll_batch(tier_arena_t *a, tier_prefetch_batch_t *batch);
+
+/* Wait for batch completion up to timeout_ns (CLOCK_MONOTONIC; 0=poll, UINT64_MAX=infinite).
+ * Safe against concurrent tier_arena_destroy() (wakes with -ECANCELED instead of hanging).
+ * Returns 0 on success, -ETIMEDOUT on timeout, or negative -errno on failure. */
+int tier_arena_wait_batch(tier_arena_t *a,
+                          tier_prefetch_batch_t *batch,
+                          uint64_t timeout_ns);
+
+/* Drop caller's reference to batch (no-op on NULL). Safe while running or after arena destroy. */
+void tier_arena_release_batch(tier_arena_t *a, tier_prefetch_batch_t *batch);
+
+/* Synchronously warm up to min(unique_count, L1 DRAM budget) pages preserving hot-to-cold order.
+ * Validates all page_indices (< num_pages) upfront; returns 0 or negative -errno. */
+int tier_arena_warm_pages(tier_arena_t *a, const uint64_t *page_indices, size_t count);
+
+/* Atomically persist currently resident page indices (hot-to-cold, CRC32-protected) to path.
+ * Rejects symlinks (-ELOOP) and writes via sibling temp + fsync + rename + dir fsync. */
+int tier_arena_save_hotset(tier_arena_t *a, const char *path);
+
+/* Validate (no symlink, exact size, magic/version/geometry, CRC32, bounds) and warm from path.
+ * Leaves arena untouched on any error (-ENOENT, -ELOOP, -EBADMSG, -EINVAL); sets *out_warmed. */
+int tier_arena_warm_from_hotset(tier_arena_t *a, const char *path, size_t *out_warmed);
 
 #ifdef __cplusplus
 }

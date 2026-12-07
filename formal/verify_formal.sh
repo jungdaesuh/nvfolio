@@ -34,7 +34,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 WORKERS="${TLC_WORKERS:-8}"
 PASSED=0
 FAILED=0
-EXPECTED_TOTAL=34
+EXPECTED_TOTAL=37
 
 run_tlc() {
     local spec="$1"
@@ -146,6 +146,10 @@ check_positive "nvfoliod_lifecycle_fixed" \
 check_positive "swap_migration_fixed" \
     "SwapMigrationFixed.tla" "SwapMigrationFixed.cfg" 4
 
+echo "--- Positive Protocol Proofs (Phase 4: Split Batch-Prefetch + Dynamic Multi-Shard Credit Lending) ---"
+check_positive "arena_batch_prefetch_and_lending_fixed" \
+    "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_fixed.cfg" "$WORKERS"
+
 echo "--- Negative Anti-Vacuity Regression Proofs (every known bug MUST fail!) ---"
 check_negative "neg_ce1_zombie_evicting" \
     "ce1_zombie_evicting.tla" "ce1_zombie.cfg" 1 \
@@ -213,6 +217,12 @@ check_negative "neg_m15_nvfoliod_lifecycle" \
 check_negative "neg_c2_swap_migration_crash" \
     "SwapMigrationCrashRecovery.tla" "SwapMigrationCrashRecovery.cfg" 1 \
     "Error: Invariant NoMissingOptBackupLockout is violated."
+check_negative "neg_p4_direct_budget_transfer_breach" \
+    "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_buggy_budget.cfg" 1 \
+    "Error: Invariant GlobalDramBudgetHeld is violated."
+check_negative "neg_p4_batch_destroy_hang" \
+    "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_buggy_destroy.cfg" 1 \
+    "Error: Deadlock reached."
 
 echo "=== Formal Gate Summary: evaluated=$((PASSED + FAILED))/$EXPECTED_TOTAL passed=$PASSED failed=$FAILED ==="
 if [[ "$FAILED" -ne 0 || "$PASSED" -ne "$EXPECTED_TOTAL" ]]; then

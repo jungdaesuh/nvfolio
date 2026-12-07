@@ -15,6 +15,7 @@ Choose the lowest-risk layer that fits the workload:
 |---|---|---|---|
 | Transparent swap-in acceleration for unmodified binaries | `nvfoliod` | `nvfoliod/nvfoliod` + `nvfoliod_bpf.o` | `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE`, `CAP_SYS_NICE` |
 | Explicit large-array / scientific / ML tensor arena larger than RAM | Userspace Arena | `tier_arena.h` (`TIER_ENGINE_AUTO` / `MOVE` / `COPY`) | Unprivileged (`userfaultfd` + `/proc/self/pagemap`) |
+| GPU VRAM / LLM KV-cache offloading to NVMe | GPU Sidecar | `nvfolio-cuda/nvfolio_cuda.h` (`PINNED_URING` / `USE_CUFILE=1`) | Unprivileged (CUDA GPU; no CPU `userfaultfd` coupling) |
 | Reclaim RAM from idle interactive/tmux user cgroups | Cold Reclaimer | `cold_reclaim.py --dry-run` -> `--apply` | Unprivileged (own `user@<uid>.service/app.slice`) |
 | Replace `zram0` with `zswap` + equal-priority striped NVMe swap | Swap Migration Ops | `ops/swap-migration/apply_swap_migration.sh` | `--dry-run` unprivileged; `--execute` requires `root` + operator approval |
 
@@ -25,7 +26,8 @@ Choose the lowest-risk layer that fits the workload:
 - **Backing directory rule:** Never place `O_DIRECT` backing files on `tmpfs` (such as `/tmp`), which rejects `O_DIRECT`. Use `$NVFOLIO_CACHE_DIR`, `$XDG_CACHE_HOME/nvfolio`, or a non-tmpfs NVMe mount.
 - **Engine, sharding & portable builds (`v0.2`):**
   - Use `TIER_ENGINE_AUTO` (prefers `UFFDIO_MOVE` on Linux 6.8+, falls back to `UFFDIO_COPY`).
-  - `num_shards=0` (`AUTO`) defaults to `K=1` single-VMA with a dynamic shared budget; set explicit `num_shards=2..8` only when multi-manager contiguous shard ranges are needed.
+  - `num_shards=0` (`AUTO`) defaults to `K=1` single-VMA with a dynamic shared budget; set explicit `num_shards=2..8` only when multi-manager contiguous shard ranges are needed (2-phase credit-based dynamic lending automatically shifts idle shard DRAM to hot shards without breaching total DRAM budget).
+  - For known upcoming pages or restart warm-up, use the split `submit`/`finish` batch API (`tier_arena_prefetch_batch` / `tier_arena_wait_batch` / `tier_arena_release_batch`) or `tier_arena_warm_pages` / `tier_arena_save_hotset` / `tier_arena_warm_from_hotset` (atomic CRC32-verified metadata).
   - `vaes_diff` uses runtime CPUID dispatch (AVX-512 VAES / AES-NI / scalar), so portable `MARCH=x86-64-v3` builds achieve full hardware VAES speed.
   - `io_engine` tags `io_uring` `sqe->ioprio` (`BE(0)` demand reads, `BE(4)` prefetches, `IDLE(0)` writebacks) to protect foreground fault latency from background writeback bursts.
   - Enable `l15_budget_pct` (compressed LZ4 pool with incremental eviction and zero-folio fast path) for compressible scientific/ML tensors; incompressible data automatically bypasses L1.5.
@@ -96,6 +98,8 @@ make test-predictor test-predictor-san
 make test-wave2-phaseA test-wave2-phaseB
 make verify-formal test-fi test-asan test-tsan
 make -C nvfoliod clean all test-unit test-asan
+# Optional GPU/VRAM sidecar (run via GPU scheduler on shared hosts):
+make -C nvfolio-cuda clean all && ./nvfolio-cuda/test_nvfolio_cuda
 ```
 
-If any C arena state transition changes, update the matching model in `formal/` (e.g., `formal/MemTierWave2_Recovery.tla`), add a targeted `--wrap=` case in `test_memtier_fi.c`, and confirm `verify-formal` (`34/34`) + `test-fi` (`21/21`) + ASan/TSan all pass with zero warnings (`-Werror`).
+If any C arena state transition changes, update the matching model in `formal/` (e.g., `formal/MemTierWave2_Recovery.tla`, `formal/ArenaBatchPrefetch.tla`), add a targeted `--wrap=` case in `test_memtier_fi.c`, and confirm `verify-formal` (`37/37`) + `test-fi` (`21/21`) + ASan/TSan all pass with zero warnings (`-Werror`).
