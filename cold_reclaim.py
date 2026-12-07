@@ -82,7 +82,7 @@ ScopeInfo = dataclasses.make_dataclass("ScopeInfo", [
     ("name", str), ("path", Path), ("mem_current_bytes", int), ("anon_bytes", int),
     ("swap_current_bytes", int), ("cpu_pct", float), ("comms", tuple[str, ...]), ("is_self", bool),
     ("psi_some_avg10", float, 0.0), ("cpu_usage_usec", int | None, None), ("cpu_sample_mono", float | None, None),
-    ("refault_anon_pages", int, 0), ("zswpin_pages", int, 0)], frozen=True)
+    ("refault_anon_pages", int, 0), ("zswpin_pages", int, 0), ("stat_sampled", bool, True)], frozen=True)
 ReclaimPlanItem = dataclasses.make_dataclass("ReclaimPlanItem", [("scope", ScopeInfo), ("request_bytes", int)], frozen=True)
 ReclaimResult = dataclasses.make_dataclass("ReclaimResult", [
     ("scope_name", str), ("requested_bytes", int), ("mem_before_bytes", int), ("mem_after_bytes", int),
@@ -125,6 +125,8 @@ def _validate_scope(sc: ScopeInfo) -> None:
     """Validate all ScopeInfo fields (reject bool, wrong type, NaN, negative, and non-sentinel Inf)."""
     if not isinstance(sc.is_self, bool):
         raise ValueError(f"scope.is_self must be bool, got {sc.is_self!r}")
+    if not isinstance(sc.stat_sampled, bool):
+        raise ValueError(f"scope.stat_sampled must be bool, got {sc.stat_sampled!r}")
     for k in ("mem_current_bytes", "anon_bytes", "swap_current_bytes", "refault_anon_pages", "zswpin_pages"):
         v = getattr(sc, k)
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
@@ -422,12 +424,12 @@ def discover_tmux_scopes(
                         if prefilter_enabled:
                             mem = _nonneg_int((_read_nofollow(sfd, "memory.current") or "").strip(), "memory.current")
                             if is_self or (keep_warm_b is not None and mem <= keep_warm_b):
-                                prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, (), is_self, 0.0, None, None))
+                                prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, (), is_self, 0.0, None, None, 0, 0, False))
                                 continue
                             if protected:
                                 comms = _read_scope_comms(sfd, proc_root, _get_proc_fd)
                                 if any(_is_protected(c, protected) for c in comms):
-                                    prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, comms, False, 0.0, None, None))
+                                    prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, comms, False, 0.0, None, None, 0, 0, False))
                                     continue
                         u0 = _kv_int(_read_nofollow(sfd, "cpu.stat") or "", "usage_usec")
                         if u0 is None:
@@ -619,19 +621,33 @@ def evaluate_refault_backoff(
     refault_window_sec: float = DEFAULT_REFAULT_WINDOW_SEC,
 ) -> tuple[frozenset[str], dict[str, dict[str, float | int]]]:
     """Identify scopes currently in backoff or bouncing refaults >= refault_bounce_pct and update state."""
-    _check_float("refault_bounce_pct", refault_bounce_pct, max_val=100.0)
+    _check_float("refault_bounce_pct", refault_bounce_pct, allow_zero=False, max_val=100.0)
     _check_float("base_backoff_sec", base_backoff_sec, allow_zero=False)
     _check_float("max_backoff_sec", max_backoff_sec, allow_zero=False)
+    if base_backoff_sec > max_backoff_sec:
+        raise ValueError(f"base_backoff_sec ({base_backoff_sec}) must be <= max_backoff_sec ({max_backoff_sec})")
     _check_float("refault_window_sec", refault_window_sec, allow_zero=False)
     now = time.time() if now_ts is None else _check_float("now_ts", now_ts)
+    for sc in scopes:
+        _validate_scope(sc)
     updated: dict[str, dict[str, float | int]] = {k: dict(v) for k, v in prev_state.items()}
+    # Clamp backward wall-clock jumps (e.g., NTP step) across ALL tracked entries (including exited scopes)
+    # so no persisted cooldown can remain unbounded past now + max_backoff_sec.
+    for entry in updated.values():
+        until_ts = float(entry.get("backoff_until_ts", 0.0))
+        if until_ts > now + max_backoff_sec:
+            entry["backoff_until_ts"] = now + max_backoff_sec
     skipped: set[str] = set()
     for sc in scopes:
         entry = updated.get(sc.name)
         if not entry:
             continue
-        if float(entry.get("backoff_until_ts", 0.0)) > now:
+        until_ts = float(entry.get("backoff_until_ts", 0.0))
+        if until_ts > now:
             skipped.add(sc.name)
+            continue
+        if not sc.stat_sampled:
+            # Prefiltered scopes did not read memory.stat; preserve prior refault baseline untouched.
             continue
         rec_b = int(entry.get("reclaimed_bytes", 0))
         prev_ts = float(entry.get("ts", 0.0))
@@ -649,7 +665,7 @@ def evaluate_refault_backoff(
             d_zswpin = max(0, sc.zswpin_pages - int(entry.get("zswpin_pages", 0)))
             # Use max rather than sum because zswap refaults can increment both counters.
             bounced_b = max(d_refault, d_zswpin) * PAGE_SIZE
-            if bounced_b * 100.0 >= rec_b * refault_bounce_pct:
+            if bounced_b > 0 and bounced_b * 100.0 >= rec_b * refault_bounce_pct:
                 runs = min(int(entry.get("backoff_runs", 0)) + 1, 6)
                 cooldown = min(base_backoff_sec * (2.0 ** (runs - 1)), max_backoff_sec)
                 entry["backoff_runs"] = runs
@@ -718,6 +734,7 @@ def execute_reclaim_plan(
     protected_comms: Iterable[str] = DEFAULT_PROTECTED_COMMS,
     meminfo_path: Path = Path("/proc/meminfo"), psi_path: Path = Path("/proc/pressure/memory"),
     proc_root: Path = Path("/proc"), lock_path: Path | None = None, allow_no_psi: bool = False,
+    _lock_held: bool = False,
 ) -> list[ReclaimResult]:
     """Execute planned memory.reclaim writes under exclusive flock in <=64 MiB live-checked chunks."""
     min_swap_b, keep_warm_b = _scaled_bytes("min_swap_free_gib", min_swap_free_gib, GIB), _scaled_bytes("keep_warm_mib", keep_warm_mib, MIB)
@@ -732,7 +749,7 @@ def execute_reclaim_plan(
     protected, results = frozenset(protected_comms), []
     if not plan:
         return results
-    with _reclaim_lock(lock_path):
+    with (contextlib.nullcontext() if _lock_held else _reclaim_lock(lock_path)):
         for item in plan:
             sc, prev_cpu, prev_mono = item.scope, item.scope.cpu_usage_usec, item.scope.cpu_sample_mono
             mem_b: int | None = None
@@ -818,7 +835,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--trigger-host-psi-avg10", type=float, default=None, help="Need gate: also trigger reclaim when host PSI avg10 >= PCT%%.")
     p.add_argument("--max-scope-reclaim-pct", type=float, default=DEFAULT_MAX_SCOPE_RECLAIM_PCT, help="Cap each scope request to PCT%% of its anon memory (default: 100).")
     p.add_argument("--state-file", type=Path, default=None, help="JSON state file for per-scope refault backoff tracking.")
-    p.add_argument("--refault-bounce-pct", type=float, default=DEFAULT_REFAULT_BOUNCE_PCT, help="Refault+zswpin bounce threshold %% triggering exponential backoff (default: 25).")
+    p.add_argument("--refault-bounce-pct", type=float, default=DEFAULT_REFAULT_BOUNCE_PCT, help="Max(refault, zswpin) bounce threshold %% triggering exponential backoff (default: 25).")
     p.add_argument("--base-backoff-sec", type=float, default=DEFAULT_BASE_BACKOFF_SEC, help="Initial backoff duration in seconds on refault bounce (default: 600).")
     p.add_argument("--max-backoff-sec", type=float, default=DEFAULT_MAX_BACKOFF_SEC, help="Maximum backoff duration in seconds (default: 21600).")
     p.add_argument("--refault-window-sec", type=float, default=DEFAULT_REFAULT_WINDOW_SEC, help="Max age (s) of a prior reclaim record before expiring stale refaults (default: 1800).")
@@ -857,9 +874,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if a.trigger_host_psi_avg10 is not None:
             _check_float("trigger_host_psi_avg10", a.trigger_host_psi_avg10, max_val=100.0)
         _check_float("max_scope_reclaim_pct", a.max_scope_reclaim_pct, allow_zero=False, max_val=100.0)
-        _check_float("refault_bounce_pct", a.refault_bounce_pct, max_val=100.0)
+        _check_float("refault_bounce_pct", a.refault_bounce_pct, allow_zero=False, max_val=100.0)
         _check_float("base_backoff_sec", a.base_backoff_sec, allow_zero=False)
         _check_float("max_backoff_sec", a.max_backoff_sec, allow_zero=False)
+        if a.base_backoff_sec > a.max_backoff_sec:
+            raise ValueError(f"base_backoff_sec ({a.base_backoff_sec}) must be <= max_backoff_sec ({a.max_backoff_sec})")
         _check_float("refault_window_sec", a.refault_window_sec, allow_zero=False)
         _scaled_bytes("min_anon_mib", a.min_anon_mib, MIB)
         _scaled_bytes("keep_warm_mib", a.keep_warm_mib, MIB)
@@ -879,98 +898,141 @@ def main(argv: Sequence[str] | None = None) -> int:
     skip_reason: str | None = None
     backed_off: frozenset[str] = frozenset()
     refault_state: dict[str, dict[str, float | int]] = {}
+    scopes: list[ScopeInfo] = []
+    plan: list[ReclaimPlanItem] = []
+    results: list[ReclaimResult] = []
+    locked = False
+    t0 = time.monotonic()
     try:
         before = read_mem_snapshot(allow_no_psi=a.allow_no_psi)
-        if not should_trigger_reclaim(
+        triggered = should_trigger_reclaim(
             before,
             trigger_mem_avail_pct=a.trigger_mem_avail_pct,
             trigger_host_psi_avg10=a.trigger_host_psi_avg10,
-        ):
-            scopes = []
-            skip_reason = "mem_available_above_trigger"
-        else:
-            scopes = discover_tmux_scopes(
-                app_slice, sample_sec=a.sample_sec, self_scope_name=read_self_cgroup_path(),
-                allow_no_psi=a.allow_no_psi, keep_warm_mib=a.keep_warm_mib, protected_comms=protected,
-            )
-            if a.state_file is not None:
-                prev_state = load_refault_state(a.state_file)
-                backed_off, refault_state = evaluate_refault_backoff(
-                    scopes, prev_state,
-                    refault_bounce_pct=a.refault_bounce_pct,
-                    base_backoff_sec=a.base_backoff_sec,
-                    max_backoff_sec=a.max_backoff_sec,
-                    refault_window_sec=a.refault_window_sec,
-                )
-    except DiscoveryError as exc:
-        return _emit_cli_error(exc)
+        )
     except (OSError, ValueError) as exc:
         if a.json:
             return _emit_cli_error(exc)
         raise
-    try:
-        plan, swap_hr = build_reclaim_plan(
-            scopes, before, min_anon_mib=a.min_anon_mib, max_reclaim_gib=a.max_reclaim_gib,
-            trigger_mem_avail_pct=a.trigger_mem_avail_pct, trigger_host_psi_avg10=a.trigger_host_psi_avg10,
-            max_scope_reclaim_pct=a.max_scope_reclaim_pct, backoff_scopes=backed_off, **shared,
-        )
-    except ValueError as exc:
-        if a.json:
-            return _emit_cli_error(exc, scopes_scanned=len(scopes))
-        raise
-    if a.apply and not plan and not a.allow_no_psi:
-        if not math.isfinite(before.psi_some_avg10):
-            print(
-                "WARNING: host memory PSI is unavailable; --apply skipped all scopes "
-                "(pass --allow-no-psi to override missing PSI).",
-                file=sys.stderr,
-            )
-        elif scopes and any(not math.isfinite(sc.psi_some_avg10) for sc in scopes):
-            missing_psi_n = sum(1 for sc in scopes if not math.isfinite(sc.psi_some_avg10))
-            print(
-                f"WARNING: memory PSI unavailable for {missing_psi_n}/{len(scopes)} scope(s); "
-                "--apply skipped all scopes (pass --allow-no-psi to override missing PSI).",
-                file=sys.stderr,
-            )
-    results, locked, t0 = [], False, time.monotonic()
-    if a.apply and plan:
+
+    swap_hr = max(0, before.swap_free_bytes - _scaled_bytes("min_swap_free_gib", a.min_swap_free_gib, GIB))
+    if not triggered:
+        skip_reason = "mem_available_above_trigger"
         try:
-            results = execute_reclaim_plan(plan, chunk_mib=a.chunk_mib, lock_path=a.lock_file, allow_no_psi=a.allow_no_psi, **shared)
-        except ReclaimLockError:
-            locked = True
-        except (OSError, ValueError) as exc:
-            if a.json or isinstance(exc, OSError):
-                return _emit_cli_error(exc, scopes_scanned=len(scopes), scopes_planned=len(plan))
+            plan, swap_hr = build_reclaim_plan(
+                scopes, before, min_anon_mib=a.min_anon_mib, max_reclaim_gib=a.max_reclaim_gib,
+                trigger_mem_avail_pct=a.trigger_mem_avail_pct, trigger_host_psi_avg10=a.trigger_host_psi_avg10,
+                max_scope_reclaim_pct=a.max_scope_reclaim_pct, backoff_scopes=backed_off, **shared,
+            )
+        except ValueError as exc:
+            if a.json:
+                return _emit_cli_error(exc, scopes_scanned=len(scopes))
             raise
-    if a.apply and a.state_file is not None and not locked and skip_reason is None:
-        now_post = time.time()
-        scope_map = {sc.name: sc for sc in scopes}
-        for res in results:
-            freed_b = max(0, res.mem_before_bytes - res.mem_after_bytes)
-            if freed_b > 0 and res.scope_name in scope_map:
-                sc = scope_map[res.scope_name]
-                ref_p, zsw_p = sc.refault_anon_pages, sc.zswpin_pages
-                with contextlib.suppress(OSError, ValueError):
-                    with _dir_fd(sc.path) as sfd:
-                        ref_p, zsw_p = _read_scope_refault_pages(_read_nofollow(sfd, "memory.stat") or "")
-                prev_runs = int(refault_state.get(res.scope_name, {}).get("backoff_runs", 0))
-                refault_state[res.scope_name] = {
-                    "ts": now_post,
-                    "reclaimed_bytes": freed_b,
-                    "refault_anon_pages": ref_p,
-                    "zswpin_pages": zsw_p,
-                    "backoff_runs": prev_runs,
-                    "backoff_until_ts": 0.0,
-                }
-        live_names = set(scope_map.keys())
-        refault_state = {
-            k: v for k, v in refault_state.items()
-            if k in live_names or float(v.get("backoff_until_ts", 0.0)) > now_post
-        }
-        try:
-            save_refault_state(a.state_file, refault_state)
-        except OSError as exc:
-            print(f"WARNING: failed to save refault state {a.state_file}: {exc}", file=sys.stderr)
+    else:
+        # Hold ONE exclusive lock across discover -> load_state -> evaluate -> plan -> execute -> post-probe -> save_state
+        # whenever --apply persists refault state, eliminating split-lock and unlocked read-modify-write races.
+        hold_outer_lock = bool(a.apply and a.state_file is not None)
+        with contextlib.ExitStack() as lock_stack:
+            if hold_outer_lock:
+                try:
+                    lock_stack.enter_context(_reclaim_lock(a.lock_file))
+                except ReclaimLockError:
+                    locked = True
+                except OSError as exc:
+                    return _emit_cli_error(exc, scopes_scanned=0, scopes_planned=0)
+            if not locked:
+                try:
+                    scopes = discover_tmux_scopes(
+                        app_slice, sample_sec=a.sample_sec, self_scope_name=read_self_cgroup_path(),
+                        allow_no_psi=a.allow_no_psi, keep_warm_mib=a.keep_warm_mib, protected_comms=protected,
+                    )
+                    if a.state_file is not None:
+                        prev_state = load_refault_state(a.state_file)
+                        backed_off, refault_state = evaluate_refault_backoff(
+                            scopes, prev_state,
+                            refault_bounce_pct=a.refault_bounce_pct,
+                            base_backoff_sec=a.base_backoff_sec,
+                            max_backoff_sec=a.max_backoff_sec,
+                            refault_window_sec=a.refault_window_sec,
+                        )
+                except DiscoveryError as exc:
+                    return _emit_cli_error(exc)
+                except (OSError, ValueError) as exc:
+                    if a.json:
+                        return _emit_cli_error(exc)
+                    raise
+                try:
+                    plan, swap_hr = build_reclaim_plan(
+                        scopes, before, min_anon_mib=a.min_anon_mib, max_reclaim_gib=a.max_reclaim_gib,
+                        trigger_mem_avail_pct=a.trigger_mem_avail_pct, trigger_host_psi_avg10=a.trigger_host_psi_avg10,
+                        max_scope_reclaim_pct=a.max_scope_reclaim_pct, backoff_scopes=backed_off, **shared,
+                    )
+                except ValueError as exc:
+                    if a.json:
+                        return _emit_cli_error(exc, scopes_scanned=len(scopes))
+                    raise
+                if a.apply and not plan and not a.allow_no_psi:
+                    if not math.isfinite(before.psi_some_avg10):
+                        print(
+                            "WARNING: host memory PSI is unavailable; --apply skipped all scopes "
+                            "(pass --allow-no-psi to override missing PSI).",
+                            file=sys.stderr,
+                        )
+                    elif scopes and any(not math.isfinite(sc.psi_some_avg10) for sc in scopes):
+                        missing_psi_n = sum(1 for sc in scopes if not math.isfinite(sc.psi_some_avg10))
+                        print(
+                            f"WARNING: memory PSI unavailable for {missing_psi_n}/{len(scopes)} scope(s); "
+                            "--apply skipped all scopes (pass --allow-no-psi to override missing PSI).",
+                            file=sys.stderr,
+                        )
+                t0 = time.monotonic()
+                if a.apply and plan:
+                    try:
+                        if hold_outer_lock:
+                            results = execute_reclaim_plan(
+                                plan, chunk_mib=a.chunk_mib, lock_path=a.lock_file,
+                                allow_no_psi=a.allow_no_psi, _lock_held=True, **shared,
+                            )
+                        else:
+                            results = execute_reclaim_plan(
+                                plan, chunk_mib=a.chunk_mib, lock_path=a.lock_file,
+                                allow_no_psi=a.allow_no_psi, **shared,
+                            )
+                    except ReclaimLockError:
+                        locked = True
+                    except (OSError, ValueError) as exc:
+                        if a.json or isinstance(exc, OSError):
+                            return _emit_cli_error(exc, scopes_scanned=len(scopes), scopes_planned=len(plan))
+                        raise
+                if hold_outer_lock and a.state_file is not None and not locked:
+                    now_post = time.time()
+                    scope_map = {sc.name: sc for sc in scopes}
+                    for res in results:
+                        freed_b = max(0, res.mem_before_bytes - res.mem_after_bytes)
+                        if freed_b > 0 and res.scope_name in scope_map:
+                            sc = scope_map[res.scope_name]
+                            ref_p, zsw_p = sc.refault_anon_pages, sc.zswpin_pages
+                            with contextlib.suppress(OSError, ValueError):
+                                with _dir_fd(sc.path) as sfd:
+                                    ref_p, zsw_p = _read_scope_refault_pages(_read_nofollow(sfd, "memory.stat") or "")
+                            prev_runs = int(refault_state.get(res.scope_name, {}).get("backoff_runs", 0))
+                            refault_state[res.scope_name] = {
+                                "ts": now_post,
+                                "reclaimed_bytes": freed_b,
+                                "refault_anon_pages": ref_p,
+                                "zswpin_pages": zsw_p,
+                                "backoff_runs": prev_runs,
+                                "backoff_until_ts": 0.0,
+                            }
+                    live_names = set(scope_map.keys())
+                    refault_state = {
+                        k: v for k, v in refault_state.items()
+                        if k in live_names or float(v.get("backoff_until_ts", 0.0)) > now_post
+                    }
+                    try:
+                        save_refault_state(a.state_file, refault_state)
+                    except OSError as exc:
+                        print(f"WARNING: failed to save refault state {a.state_file}: {exc}", file=sys.stderr)
     try:
         elapsed, after = time.monotonic() - t0, read_mem_snapshot(allow_no_psi=a.allow_no_psi)
     except (OSError, ValueError) as exc:

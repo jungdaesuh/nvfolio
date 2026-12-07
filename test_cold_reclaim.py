@@ -3256,6 +3256,499 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             self.assertEqual(payload["skip_reason"], "mem_available_above_trigger")
             self.assertEqual(payload["scopes_scanned"], 0)
 
+    def test_stateful_property_fuzzer_and_edge_hardening(self) -> None:
+        """Property-based stateful fuzzer (300 randomized multi-tick traces) against an exact
+        independent reference oracle + non-vacuity counters, plus targeted end-to-end checks for
+        CR-1..CR-5, unified lock ownership (no split-lock / RMW clobber / swallowed lock OSError),
+        stat_sampled validation, and absent-scope NTP clamping."""
+        # 1. Targeted negative boundary checks (CR-1, CR-2, F-5).
+        sc_ok = cr.ScopeInfo(
+            "tmux-spawn-edge.scope", Path("/fake/e"), 512 * cr.MIB, 400 * cr.MIB, 0, 0.1, ("agy",), False, 0.0,
+            100, 1.0, refault_anon_pages=100, zswpin_pages=50,
+        )
+        with self.assertRaises(ValueError):
+            cr.evaluate_refault_backoff([sc_ok], {}, now_ts=1000.0, refault_bounce_pct=0.0)
+        with self.assertRaises(ValueError):
+            cr.evaluate_refault_backoff([sc_ok], {}, now_ts=1000.0, base_backoff_sec=1200.0, max_backoff_sec=600.0)
+        with self.assertRaises(ValueError):
+            cr.main(["--dry-run", "--refault-bounce-pct", "0"])
+        with self.assertRaises(ValueError):
+            cr.main(["--dry-run", "--base-backoff-sec", "1200", "--max-backoff-sec", "600"])
+        for bad_sampled in ("false", 0, 1, None):
+            sc_bad = cr.ScopeInfo(
+                "tmux-spawn-bad.scope", Path("/fake/b"), 512 * cr.MIB, 400 * cr.MIB, 0, 0.1, ("agy",), False, 0.0,
+                100, 1.0, 0, 0, bad_sampled,  # type: ignore[arg-type]
+            )
+            with self.assertRaises(ValueError):
+                cr._validate_scope(sc_bad)
+            with self.assertRaises(ValueError):
+                cr.evaluate_refault_backoff([sc_bad], {}, now_ts=1000.0)
+            with self.assertRaises(ValueError):
+                cr.build_reclaim_plan([sc_bad], _snap(20.0))
+
+        # 2. Backward NTP clock jump clamps backoff_until_ts <= now + max_backoff_sec for BOTH present and absent scopes (CR-3, F-7).
+        prev_ntp = {
+            "tmux-spawn-edge.scope": {
+                "ts": 5000.0, "reclaimed_bytes": 0, "refault_anon_pages": 100, "zswpin_pages": 50,
+                "backoff_runs": 1, "backoff_until_ts": 5600.0,
+            },
+            "tmux-spawn-exited.scope": {
+                "ts": 5000.0, "reclaimed_bytes": 0, "refault_anon_pages": 100, "zswpin_pages": 50,
+                "backoff_runs": 2, "backoff_until_ts": 100000.0,
+            },
+        }
+        sk_ntp, st_ntp = cr.evaluate_refault_backoff(
+            [sc_ok], prev_ntp, now_ts=1000.0, base_backoff_sec=600.0, max_backoff_sec=1800.0,
+        )
+        self.assertIn("tmux-spawn-edge.scope", sk_ntp)
+        self.assertNotIn("tmux-spawn-exited.scope", sk_ntp)
+        self.assertEqual(st_ntp["tmux-spawn-edge.scope"]["backoff_until_ts"], 2800.0)
+        self.assertEqual(st_ntp["tmux-spawn-exited.scope"]["backoff_until_ts"], 2800.0)
+
+        # 3. End-to-end real cgroupfs discovery -> evaluate_refault_backoff proving BOTH prefilter
+        #    branches (is_self / <=keep_warm_mib AND protected_comms) emit stat_sampled=False while
+        #    sampled scopes emit stat_sampled=True (CR-5, F-4).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "app.slice"
+            proc = root / "proc"
+            app.mkdir()
+            proc.mkdir()
+            for pid_n, comm_s in ((5001, "zsh"), (5002, "zsh"), (5003, "python3"), (5004, "zsh")):
+                (proc / str(pid_n)).mkdir()
+                (proc / str(pid_n) / "comm").write_text(f"{comm_s}\n")
+            _populate_scope(app / "tmux-spawn-small.scope", mem_bytes=64 * cr.MIB, anon_bytes=60 * cr.MIB, pids=(5001,))
+            _populate_scope(app / "tmux-spawn-self.scope", mem_bytes=512 * cr.MIB, anon_bytes=500 * cr.MIB, pids=(5002,))
+            _populate_scope(app / "tmux-spawn-prot.scope", mem_bytes=512 * cr.MIB, anon_bytes=500 * cr.MIB, pids=(5003,))
+            _populate_scope(app / "tmux-spawn-elig.scope", mem_bytes=512 * cr.MIB, anon_bytes=500 * cr.MIB, pids=(5004,))
+            (app / "tmux-spawn-elig.scope" / "memory.stat").write_text(
+                f"anon {500 * cr.MIB}\nworkingset_refault_anon 12000\nzswpin 4000\n"
+            )
+            discovered = cr.discover_tmux_scopes(
+                app, sample_sec=0.01, self_scope_name="/user.slice/tmux-spawn-self.scope",
+                proc_root=proc, keep_warm_mib=96.0, protected_comms=("python3",),
+            )
+            by_name = {sc.name: sc for sc in discovered}
+            self.assertFalse(by_name["tmux-spawn-small.scope"].stat_sampled)
+            self.assertFalse(by_name["tmux-spawn-self.scope"].stat_sampled)
+            self.assertFalse(by_name["tmux-spawn-prot.scope"].stat_sampled)
+            self.assertTrue(by_name["tmux-spawn-elig.scope"].stat_sampled)
+            self.assertEqual(by_name["tmux-spawn-elig.scope"].refault_anon_pages, 12000)
+            self.assertEqual(by_name["tmux-spawn-elig.scope"].zswpin_pages, 4000)
+
+            prev_disc = {
+                name: {
+                    "ts": 1000.0, "reclaimed_bytes": 200 * cr.MIB,
+                    "refault_anon_pages": 9999, "zswpin_pages": 8888,
+                    "backoff_runs": 2, "backoff_until_ts": 0.0,
+                }
+                for name in by_name
+            }
+            sk_disc, st_disc = cr.evaluate_refault_backoff(discovered, prev_disc, now_ts=5000.0, refault_window_sec=1800.0)
+            self.assertEqual(sk_disc, frozenset())
+            for pref_name in ("tmux-spawn-small.scope", "tmux-spawn-self.scope", "tmux-spawn-prot.scope"):
+                self.assertEqual(st_disc[pref_name]["refault_anon_pages"], 9999, pref_name)
+                self.assertEqual(st_disc[pref_name]["zswpin_pages"], 8888, pref_name)
+                self.assertEqual(st_disc[pref_name]["backoff_runs"], 2, pref_name)
+            self.assertEqual(st_disc["tmux-spawn-elig.scope"]["refault_anon_pages"], 12000)
+            self.assertEqual(st_disc["tmux-spawn-elig.scope"]["zswpin_pages"], 4000)
+            self.assertEqual(st_disc["tmux-spawn-elig.scope"]["backoff_runs"], 0)
+
+        # 4. Unified exclusive lock in main() for --apply --state-file (CR-4, F-1a, F-1b, F-2, F-6):
+        #    (a) Locked empty-plan run returns rc=1, locked=True, leaves state bytes untouched even when state WOULD mutate;
+        #    (b) Non-empty --apply holds lock continuously across execute -> post-reclaim probe -> save (no split-lock window);
+        #    (c) Real 2-process overlap cannot clobber Process A's saved state with Process B's stale state;
+        #    (d) Symlinked or missing-parent --lock-file on empty-plan --apply --state-file fails closed with rc=2 + JSON errno.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_p = root / "reclaim.lock"
+            state_p = root / "state.json"
+            prev_mut = {
+                "tmux-spawn-edge.scope": {
+                    "ts": 1.0, "reclaimed_bytes": 200 * cr.MIB,
+                    "refault_anon_pages": 10000, "zswpin_pages": 5000,
+                    "backoff_runs": 2, "backoff_until_ts": 0.0,
+                }
+            }
+            cr.save_refault_state(state_p, prev_mut)
+            orig_bytes = state_p.read_bytes()
+            snap_low = cr.MemSnapshot(100 * cr.GIB, 20 * cr.GIB, 128 * cr.GIB, 100 * cr.GIB, 0.0)
+
+            # (a) Contended lock with an empty-plan sampled scope whose stale record WOULD be reset if written unlocked.
+            sc_busy_sampled = cr.ScopeInfo(
+                "tmux-spawn-edge.scope", Path("/fake/e"), 512 * cr.MIB, 400 * cr.MIB, 0, 5.0, ("agy",), False, 0.0,
+                100, 1.0, refault_anon_pages=100, zswpin_pages=50, stat_sampled=True,
+            )
+            self.assertEqual(cr.build_reclaim_plan([sc_busy_sampled], snap_low, trigger_mem_avail_pct=25.0)[0], [])
+            with cr._reclaim_lock(lock_p):
+                out_buf = io.StringIO()
+                with (
+                    mock.patch.object(cr, "read_mem_snapshot", return_value=snap_low),
+                    mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_busy_sampled]),
+                    mock.patch("sys.stdout", out_buf),
+                ):
+                    rc = cr.main([
+                        "--apply", "--json", "--trigger-mem-avail-pct", "25",
+                        "--state-file", str(state_p), "--lock-file", str(lock_p),
+                    ])
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertTrue(payload["locked"])
+            self.assertEqual(payload["results"], [])
+            self.assertEqual(state_p.read_bytes(), orig_bytes)
+
+            # (b) Real non-mocked execute_reclaim_plan(..., _lock_held=True) handoff: verifies no self-deadlock on flock,
+            #     real chunked writes, continuous lock across post-reclaim probe & save, and clean lock release on return.
+            proc_hold = root / "proc_hold"
+            proc_hold.mkdir()
+            meminfo_hold = root / "meminfo_hold"
+            psi_hold = root / "psi_hold"
+            _write_meminfo_atomic(meminfo_hold, 100 * cr.GIB, 20 * cr.GIB)
+            psi_hold.write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+            s_dir = root / "tmux-spawn-hold.scope"
+            _populate_scope(s_dir, mem_bytes=512 * cr.MIB, anon_bytes=400 * cr.MIB, cpu_usec=100)
+            (s_dir / "memory.stat").write_text(f"anon {400 * cr.MIB}\nworkingset_refault_anon 222\nzswpin 111\n")
+            sc_hold = cr.ScopeInfo(
+                s_dir.name, s_dir, 512 * cr.MIB, 400 * cr.MIB, 0, 0.1, ("agy",), False, 0.0,
+                100, time.monotonic() - 1.0, refault_anon_pages=100, zswpin_pages=50,
+            )
+            fake_res = [cr.ReclaimResult(s_dir.name, 200 * cr.MIB, 512 * cr.MIB, 312 * cr.MIB, 0, 200 * cr.MIB, "reclaimed", 0)]
+            orig_exec = cr.execute_reclaim_plan
+            orig_read_ref = cr._read_scope_refault_pages
+            probe_checked = {"still_locked": False, "chunks_written": 0}
+
+            def _exec_real_isolated(plan: list[cr.ReclaimPlanItem], **kw: object) -> list[cr.ReclaimResult]:
+                kw["meminfo_path"] = meminfo_hold
+                kw["psi_path"] = psi_hold
+                kw["proc_root"] = proc_hold
+                return orig_exec(plan, **kw)  # type: ignore[arg-type]
+
+            def _sim_reclaim_write(sd: Path, data: bytes) -> None:
+                chunk = int(data.decode("ascii").strip())
+                cur = int((sd / "memory.current").read_text().strip())
+                sw = int((sd / "memory.swap.current").read_text().strip())
+                (sd / "memory.current").write_text(f"{max(0, cur - chunk)}\n")
+                (sd / "memory.swap.current").write_text(f"{sw + chunk}\n")
+                probe_checked["chunks_written"] += 1
+
+            def _assert_locked_during_post_probe(txt: str) -> tuple[int, int]:
+                try:
+                    with cr._reclaim_lock(lock_p):
+                        raise AssertionError("lock was released before post-reclaim probe and save_refault_state!")
+                except cr.ReclaimLockError:
+                    probe_checked["still_locked"] = True
+                return orig_read_ref(txt)
+
+            out_hold = io.StringIO()
+            with (
+                mock.patch.object(cr, "read_mem_snapshot", return_value=snap_low),
+                mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_hold]),
+                mock.patch.object(cr, "execute_reclaim_plan", side_effect=_exec_real_isolated),
+                mock.patch.object(cr, "_write_reclaim_nofollow", side_effect=_sim_reclaim_write),
+                mock.patch.object(cr, "_read_scope_refault_pages", side_effect=_assert_locked_during_post_probe),
+                mock.patch("sys.stdout", out_hold),
+            ):
+                rc_hold = cr.main([
+                    "--apply", "--json", "--trigger-mem-avail-pct", "25",
+                    "--state-file", str(state_p), "--lock-file", str(lock_p),
+                ])
+            self.assertEqual(rc_hold, 0)
+            self.assertTrue(probe_checked["still_locked"])
+            self.assertGreaterEqual(probe_checked["chunks_written"], 4)
+            p_hold = json.loads(out_hold.getvalue())
+            self.assertFalse(p_hold["locked"])
+            self.assertEqual(p_hold["scope_ram_freed_mib"], 304.0)
+            saved_hold = cr.load_refault_state(state_p)
+            self.assertEqual(saved_hold[s_dir.name]["reclaimed_bytes"], 304 * cr.MIB)
+            self.assertEqual(saved_hold[s_dir.name]["refault_anon_pages"], 222)
+            # Lock must be cleanly released after main() returns.
+            with cr._reclaim_lock(lock_p):
+                pass
+
+            # (c) Real 2-process overlap (fork + OS flock): Process B arrives while A holds lock and cannot clobber A's state.
+            state_2p = root / "state_2p.json"
+            lock_2p = root / "lock_2p.lock"
+            cr.save_refault_state(state_2p, {})
+            r_fd, w_fd = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                os.close(w_fd)
+                os.read(r_fd, 1)  # Wait until parent is inside locked execute_reclaim_plan.
+                os.close(r_fd)
+                sc_empty = cr.ScopeInfo("tmux-spawn-empty.scope", root / "none", 64 * cr.MIB, 0, 0, 0.0, ("zsh",), False, 0.0, None, None, 0, 0, False)
+                out_child = io.StringIO()
+                with (
+                    mock.patch.object(cr, "read_mem_snapshot", return_value=snap_low),
+                    mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_empty]),
+                    mock.patch("sys.stdout", out_child),
+                ):
+                    rc_c = cr.main([
+                        "--apply", "--json", "--trigger-mem-avail-pct", "25",
+                        "--state-file", str(state_2p), "--lock-file", str(lock_2p),
+                    ])
+                os._exit(0 if (rc_c == 1 and json.loads(out_child.getvalue())["locked"] is True) else 99)
+            os.close(r_fd)
+            try:
+                def _signal_then_reclaim(plan: list[cr.ReclaimPlanItem], **_kw: object) -> list[cr.ReclaimResult]:
+                    os.write(w_fd, b"1")
+                    os.close(w_fd)
+                    time.sleep(0.15)
+                    return fake_res
+
+                out_parent = io.StringIO()
+                with (
+                    mock.patch.object(cr, "read_mem_snapshot", return_value=snap_low),
+                    mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_hold]),
+                    mock.patch.object(cr, "execute_reclaim_plan", side_effect=_signal_then_reclaim),
+                    mock.patch("sys.stdout", out_parent),
+                ):
+                    rc_p = cr.main([
+                        "--apply", "--json", "--trigger-mem-avail-pct", "25",
+                        "--state-file", str(state_2p), "--lock-file", str(lock_2p),
+                    ])
+                _, child_st = os.waitpid(pid, 0)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.close(w_fd)
+                with contextlib.suppress(OSError):
+                    os.waitpid(pid, 0)
+                raise
+            self.assertEqual(rc_p, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(child_st), 0)
+            self.assertEqual(cr.load_refault_state(state_2p)[s_dir.name]["reclaimed_bytes"], 200 * cr.MIB)
+
+            # (d) Symlinked and missing-parent --lock-file on empty-plan --apply --state-file fail closed (rc=2 + JSON errno).
+            sym_l = root / "sym_empty.lock"
+            sym_l.symlink_to(lock_p)
+            sc_pref_only = cr.ScopeInfo(
+                "tmux-spawn-pref.scope", root / "pref", 64 * cr.MIB, 0, 0, 0.0, ("zsh",), False, 0.0,
+                None, None, 0, 0, False,
+            )
+            for bad_lock, want_err in ((sym_l, errno.ELOOP), (root / "missing_dir" / "x.lock", errno.ENOENT)):
+                out_e, err_e = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(cr, "read_mem_snapshot", return_value=snap_low),
+                    mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_pref_only]),
+                    mock.patch("sys.stdout", out_e),
+                    mock.patch("sys.stderr", err_e),
+                ):
+                    rc_e = cr.main([
+                        "--apply", "--json", "--trigger-mem-avail-pct", "25",
+                        "--state-file", str(state_p), "--lock-file", str(bad_lock),
+                    ])
+                self.assertEqual(rc_e, 2)
+                e_data = json.loads(out_e.getvalue())
+                self.assertEqual(e_data["errno"], want_err)
+                self.assertEqual(e_data["mode"], "apply")
+                self.assertNotIn("Traceback", err_e.getvalue())
+
+        # 5. Deterministic 300-trace stateful property fuzzer verified against an EXACT independent
+        #    reference oracle + non-vacuity branch-activation counters.
+        def _oracle_eval(
+            scopes_in: list[cr.ScopeInfo],
+            prev_st: dict[str, dict[str, float | int]],
+            *,
+            now_v: float,
+            bounce_pct_v: float,
+            base_b_v: float,
+            max_b_v: float,
+            win_s_v: float,
+            counters_map: dict[str, int],
+        ) -> tuple[frozenset[str], dict[str, dict[str, float | int]]]:
+            present_names = {s.name for s in scopes_in}
+            exp_st = {k: dict(v) for k, v in prev_st.items()}
+            for k, e in exp_st.items():
+                u = float(e.get("backoff_until_ts", 0.0))
+                if u > now_v + max_b_v:
+                    e["backoff_until_ts"] = now_v + max_b_v
+                    if k in present_names:
+                        counters_map["ntp_clamps_present"] += 1
+                    else:
+                        counters_map["ntp_clamps_absent"] += 1
+            exp_sk: set[str] = set()
+            for sc in scopes_in:
+                e = exp_st.get(sc.name)
+                if not e:
+                    continue
+                if float(e.get("backoff_until_ts", 0.0)) > now_v:
+                    exp_sk.add(sc.name)
+                    continue
+                if not sc.stat_sampled:
+                    counters_map["unsampled_preservations"] += 1
+                    continue
+                rec_b = int(e.get("reclaimed_bytes", 0))
+                prev_ts = float(e.get("ts", 0.0))
+                if rec_b > 0 and prev_ts > 0.0 and (now_v - prev_ts) == win_s_v:
+                    counters_map["dt_eq_window_hits"] += 1
+                if rec_b > 0 and prev_ts > 0.0 and (now_v - prev_ts) > win_s_v:
+                    counters_map["window_expiries"] += 1
+                    e["reclaimed_bytes"] = 0
+                    e["backoff_runs"] = 0
+                    e["backoff_until_ts"] = 0.0
+                    e["refault_anon_pages"] = sc.refault_anon_pages
+                    e["zswpin_pages"] = sc.zswpin_pages
+                    e["ts"] = now_v
+                    continue
+                if rec_b > 0:
+                    prev_ref = int(e.get("refault_anon_pages", 0))
+                    prev_zsw = int(e.get("zswpin_pages", 0))
+                    if sc.refault_anon_pages < prev_ref or sc.zswpin_pages < prev_zsw:
+                        counters_map["counter_resets"] += 1
+                    dr = max(0, sc.refault_anon_pages - prev_ref)
+                    dz = max(0, sc.zswpin_pages - prev_zsw)
+                    b_max = max(dr, dz) * cr.PAGE_SIZE
+                    b_sum = (dr + dz) * cr.PAGE_SIZE
+                    if b_max * 100.0 < rec_b * bounce_pct_v and b_sum * 100.0 >= rec_b * bounce_pct_v:
+                        counters_map["max_vs_sum_distinguished"] += 1
+                    if b_max > 0 and b_max * 100.0 >= rec_b * bounce_pct_v:
+                        runs = min(int(e.get("backoff_runs", 0)) + 1, 6)
+                        cd = min(base_b_v * (2.0 ** (runs - 1)), max_b_v)
+                        e["backoff_runs"] = runs
+                        e["backoff_until_ts"] = now_v + cd
+                        e["reclaimed_bytes"] = 0
+                        e["refault_anon_pages"] = sc.refault_anon_pages
+                        e["zswpin_pages"] = sc.zswpin_pages
+                        e["ts"] = now_v
+                        exp_sk.add(sc.name)
+                        counters_map["bounces"] += 1
+                        if runs >= 2:
+                            counters_map["escalations"] += 1
+                    else:
+                        e["backoff_runs"] = 0
+                        e["backoff_until_ts"] = 0.0
+            return frozenset(exp_sk), exp_st
+
+        def _oracle_plan(
+            scopes_in: list[cr.ScopeInfo],
+            snap_in: cr.MemSnapshot,
+            *,
+            trig_pct_v: float | None,
+            scope_pct_v: float,
+            backed_off_v: frozenset[str],
+            counters_map: dict[str, int],
+        ) -> tuple[list[tuple[str, int]], int]:
+            min_swap_b = int(cr.DEFAULT_MIN_SWAP_FREE_GIB * cr.GIB)
+            swap_hr_v = max(0, snap_in.swap_free_bytes - min_swap_b)
+            if trig_pct_v is not None:
+                avail_pct = (snap_in.mem_available_bytes * 100.0 / snap_in.mem_total_bytes) if snap_in.mem_total_bytes > 0 else 0.0
+                if avail_pct >= trig_pct_v:
+                    counters_map["trigger_skips"] += 1
+                    return [], swap_hr_v
+            if snap_in.psi_some_avg10 >= cr.DEFAULT_MAX_PSI_AVG10:
+                return [], swap_hr_v
+            keep_b = int(cr.DEFAULT_KEEP_WARM_MIB * cr.MIB)
+            min_anon_b = int(cr.DEFAULT_MIN_ANON_MIB * cr.MIB)
+            rem = min(int(cr.DEFAULT_MAX_RECLAIM_GIB * cr.GIB), swap_hr_v)
+            elig = [
+                s for s in scopes_in
+                if not s.is_self and s.name not in backed_off_v
+                and s.cpu_pct <= cr.DEFAULT_IDLE_CPU_PCT
+                and s.psi_some_avg10 < cr.DEFAULT_MAX_PSI_AVG10
+                and s.anon_bytes >= min_anon_b and s.mem_current_bytes > keep_b
+            ]
+            elig.sort(key=lambda s: s.anon_bytes, reverse=True)
+            out_plan: list[tuple[str, int]] = []
+            for s in elig:
+                if rem < cr.MIN_RECLAIM_BYTES:
+                    break
+                cap = ((max(0, min(s.anon_bytes, s.mem_current_bytes) - keep_b)) // cr.PAGE_SIZE) * cr.PAGE_SIZE
+                if scope_pct_v < 100.0:
+                    cap = min(cap, (int(s.anon_bytes * (scope_pct_v / 100.0)) // cr.PAGE_SIZE) * cr.PAGE_SIZE)
+                req = (min(cap, rem) // cr.PAGE_SIZE) * cr.PAGE_SIZE
+                if req >= cr.MIN_RECLAIM_BYTES:
+                    out_plan.append((s.name, req))
+                    rem -= req
+            if out_plan:
+                counters_map["plans_nonempty"] += 1
+            return out_plan, swap_hr_v
+
+        rng = random.Random(20261207)
+        counters = {
+            "bounces": 0, "escalations": 0, "max_vs_sum_distinguished": 0,
+            "dt_eq_window_hits": 0, "window_expiries": 0,
+            "ntp_clamps_present": 0, "ntp_clamps_absent": 0,
+            "unsampled_preservations": 0, "counter_resets": 0,
+            "plans_nonempty": 0, "trigger_skips": 0,
+        }
+        for trial in range(300):
+            base_b = rng.choice([60.0, 300.0, 600.0])
+            max_b = rng.choice([base_b, base_b * 4.0, base_b * 16.0])
+            win_s = rng.choice([600.0, 1800.0])
+            bounce_pct = rng.choice([5.0, 25.0, 50.0, 100.0])
+            scope_pct = rng.choice([10.0, 25.0, 50.0, 100.0])
+            trig_pct = rng.choice([None, 20.0, 35.0])
+            now = 10_000.0
+            state: dict[str, dict[str, float | int]] = {}
+            ref_cnt = {"s0": 1000, "s1": 500}
+            zsw_cnt = {"s0": 800, "s1": 400}
+
+            for step in range(10):
+                dt = rng.choice([-2500.0, -300.0, 0.0, 120.0, win_s, win_s + 1.0])
+                now = max(100.0, now + dt)
+                for sid in ("s0", "s1"):
+                    if rng.random() < 0.15:
+                        ref_cnt[sid] = rng.randint(0, 200)
+                        zsw_cnt[sid] = rng.randint(0, 200)
+                    else:
+                        # Include moderate deltas (~3k-12k pages) so max-vs-sum boundary is frequently crossed.
+                        ref_cnt[sid] += rng.choice([0, rng.randint(2000, 12000), rng.randint(15000, 40000)])
+                        zsw_cnt[sid] += rng.choice([0, rng.randint(2000, 12000), rng.randint(15000, 40000)])
+
+                scopes = []
+                for sid in ("s0", "s1"):
+                    if rng.random() < 0.12:
+                        # Scope temporarily absent/exited so absent-scope NTP clamping is exercised.
+                        continue
+                    anon = rng.choice([64, 160, 400, 1024]) * cr.MIB
+                    mem = anon + rng.choice([0, 32, 64]) * cr.MIB
+                    sampled = rng.random() > 0.15
+                    scopes.append(cr.ScopeInfo(
+                        f"tmux-spawn-{sid}.scope", Path(f"/fake/{sid}"),
+                        mem, anon if sampled else 0, 0, rng.choice([0.1, 0.4, 2.0]),
+                        ("agy",), False, rng.choice([0.0, 0.2, 2.5]),
+                        100 if sampled else None, 1.0 if sampled else None,
+                        ref_cnt[sid] if sampled else 0, zsw_cnt[sid] if sampled else 0, sampled,
+                    ))
+
+                exp_skipped, exp_state = _oracle_eval(
+                    scopes, state, now_v=now, bounce_pct_v=bounce_pct,
+                    base_b_v=base_b, max_b_v=max_b, win_s_v=win_s, counters_map=counters,
+                )
+                skipped, new_state = cr.evaluate_refault_backoff(
+                    scopes, state, now_ts=now, refault_bounce_pct=bounce_pct,
+                    base_backoff_sec=base_b, max_backoff_sec=max_b, refault_window_sec=win_s,
+                )
+                self.assertEqual(skipped, exp_skipped, f"trial={trial} step={step}: skipped mismatch")
+                self.assertEqual(new_state, exp_state, f"trial={trial} step={step}: state mismatch")
+
+                mem_avail = rng.choice([10, 22, 50, 90]) * cr.GIB
+                snap = cr.MemSnapshot(100 * cr.GIB, mem_avail, 128 * cr.GIB, rng.choice([2, 20, 80]) * cr.GIB, rng.choice([0.0, 0.5, 2.0]))
+                exp_plan, exp_swap_hr = _oracle_plan(
+                    scopes, snap, trig_pct_v=trig_pct, scope_pct_v=scope_pct,
+                    backed_off_v=exp_skipped, counters_map=counters,
+                )
+                plan, swap_hr = cr.build_reclaim_plan(
+                    scopes, snap, trigger_mem_avail_pct=trig_pct,
+                    max_scope_reclaim_pct=scope_pct, backoff_scopes=skipped,
+                )
+                self.assertEqual(swap_hr, exp_swap_hr, f"trial={trial} step={step}: swap_hr mismatch")
+                self.assertEqual([(it.scope.name, it.request_bytes) for it in plan], exp_plan, f"trial={trial} step={step}: plan mismatch")
+
+                for it in plan:
+                    new_state[it.scope.name] = {
+                        "ts": now,
+                        "reclaimed_bytes": it.request_bytes,
+                        "refault_anon_pages": it.scope.refault_anon_pages,
+                        "zswpin_pages": it.scope.zswpin_pages,
+                        "backoff_runs": int(new_state.get(it.scope.name, {}).get("backoff_runs", 0)),
+                        "backoff_until_ts": 0.0,
+                    }
+                state = new_state
+
+        # Non-vacuity gate: every critical branch must have executed across the 300 traces.
+        for key, count in counters.items():
+            self.assertGreater(count, 0, f"vacuous property fuzzer: branch counter {key!r} never fired!")
+
 
 def dataclasses_replace_path(sc: cr.ScopeInfo, new_path: Path) -> cr.ScopeInfo:
     return cr.ScopeInfo(
