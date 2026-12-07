@@ -139,6 +139,12 @@ static _Atomic int fi_copy_missing_dontwake = 0;
 static _Atomic int fi_copy_eexist_left = 0;
 static _Atomic int fi_copy_eexist_hits = 0;
 static _Atomic int fi_copy_eexist_arm_madvise = 0;
+static _Atomic int fi_copy_pure_eexist_left = 0;
+static _Atomic int fi_copy_pure_eexist_hits = 0;
+static _Atomic uint64_t fi_copy_pure_eexist_addr = 0;
+static _Atomic int fi_copy_pure_eexist_once_per_page = 0;
+static uint8_t fi_copy_pure_eexist_seen[256];
+static _Atomic uint64_t fi_copy_pure_eexist_base = 0;
 static _Atomic int fi_copy_mid_enomem_left = 0;
 static _Atomic int fi_copy_mid_enomem_hits = 0;
 static _Atomic int fi_copy_mid_armed = 0;
@@ -303,6 +309,12 @@ static void fi_reset_all(void) {
     atomic_store(&fi_copy_eexist_left, 0);
     atomic_store(&fi_copy_eexist_hits, 0);
     atomic_store(&fi_copy_eexist_arm_madvise, 0);
+    atomic_store(&fi_copy_pure_eexist_left, 0);
+    atomic_store(&fi_copy_pure_eexist_hits, 0);
+    atomic_store(&fi_copy_pure_eexist_addr, 0);
+    atomic_store(&fi_copy_pure_eexist_once_per_page, 0);
+    atomic_store(&fi_copy_pure_eexist_base, 0);
+    memset(fi_copy_pure_eexist_seen, 0, sizeof(fi_copy_pure_eexist_seen));
     atomic_store(&fi_copy_mid_enomem_left, 0);
     atomic_store(&fi_copy_mid_enomem_hits, 0);
     atomic_store(&fi_copy_mid_armed, 0);
@@ -592,6 +604,30 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
                 }
                 cp->copy = sub.copy;
                 return r;
+            }
+        }
+        /* Synthetic transient EEXIST (no partial copy) to test Finding 4 per-page batch retries & -EBUSY. */
+        if (cp->len == 65536 && atomic_load(&fi_copy_pure_eexist_left) > 0) {
+            int fire = 0;
+            uint64_t tgt = atomic_load(&fi_copy_pure_eexist_addr);
+            if (tgt != 0) {
+                fire = (cp->dst == tgt);
+            } else if (atomic_load(&fi_copy_pure_eexist_once_per_page)) {
+                uint64_t b = atomic_load(&fi_copy_pure_eexist_base);
+                if (b != 0 && cp->dst >= b) {
+                    uint64_t p = (cp->dst - b) / 65536u;
+                    if (p < 256u && !fi_copy_pure_eexist_seen[p]) {
+                        fi_copy_pure_eexist_seen[p] = 1u;
+                        fire = 1;
+                    }
+                }
+            } else {
+                fire = 1;
+            }
+            if (fire && consume_budget(&fi_copy_pure_eexist_left, &fi_copy_pure_eexist_hits)) {
+                cp->copy = 0;
+                errno = EEXIST;
+                return -1;
             }
         }
         /* Real kernel EEXIST: pre-populate first 4 KiB subpage preserving caller WP mode,
@@ -3918,6 +3954,73 @@ static void test_fi21_phase1_c1_m1_m2_m3_m5(const char *dir) {
     printf("  [PASS] FI-21 (v0.1.1 C1/M1/M2/M3/M5/arch-2/7b): ghost-WP, COPY holes, WP-move wake, K=2 init safety, 0 wake storm\n");
 }
 
+/* ============================================================================
+ * FI-22 (Finding 4): Per-page batch retry budget (80 transient -EAGAIN across
+ * 80 distinct pages in 1 batch succeeds rc=0; >64 on 1 page returns -EBUSY, not -EIO)
+ * ============================================================================ */
+static void test_fi22_f4_batch_per_page_retries_and_ebusy(const char *dir) {
+    g_current_test = "FI-22";
+    alarm(30);
+    fi_reset_all();
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/fi22_f4_batch_retry.bin", dir);
+    fi_track_path(path);
+
+    const size_t ps = 65536u;
+    const uint64_t N = 96u;
+    tier_arena_config_t cfg = {
+        .backing_path = path, .num_pages = N, .page_size = ps, .dram_budget_pages = 80u,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 32,
+        .init_pattern_seed = 0xF422ULL, .materialize_pattern = 1, .unlink_on_close = 1,
+        .engine_mode = TIER_ENGINE_COPY, .num_shards = 1,
+    };
+    tier_arena_t *a = NULL;
+    CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "FI-22 create failed");
+    uint64_t base_addr = (uint64_t)(uintptr_t)tier_arena_base(a);
+
+    /* Phase A: 80 distinct pages in 1 batch, 1 transient EEXIST (-EAGAIN) on EACH page
+     * -> 80 total retries > old 64 per-batch limit, 1 per page -> MUST succeed (rc=0)! */
+    uint64_t pgs[80];
+    for (uint64_t i = 0; i < 80u; i++) pgs[i] = i;
+    atomic_store(&fi_copy_pure_eexist_base, base_addr);
+    atomic_store(&fi_copy_pure_eexist_once_per_page, 1);
+    atomic_store(&fi_copy_pure_eexist_left, 80);
+
+    tier_prefetch_batch_t *b1 = NULL;
+    CHECK(tier_arena_prefetch_batch(a, pgs, 80u, &b1) == 0 && b1 != NULL, "FI-22A submit failed");
+    int rc1 = tier_arena_wait_batch(a, b1, 15ULL * 1000000000ULL);
+    tier_arena_release_batch(a, b1);
+    int hits_a = atomic_load(&fi_copy_pure_eexist_hits);
+    CHECK(hits_a == 80, "FI-22A vacuous: expected 80 injected -EAGAIN retries, got %d", hits_a);
+    CHECK(rc1 == 0, "FI-22A FAIL: 80 distinct-page retries failed with rc=%d (expected 0)", rc1);
+
+    /* Phase B: evict all, then inject 70 consecutive transient EEXIST (-EAGAIN) on page 85
+     * -> exhausts page 85's per-page 64-retry cap -> MUST return -EBUSY (NOT -EIO)! */
+    fi_reset_all();
+    CHECK(tier_arena_evict_all(a) == 0, "FI-22B evict_all failed");
+    uint64_t single_pg = 85u;
+    atomic_store(&fi_copy_pure_eexist_addr, base_addr + single_pg * ps);
+    atomic_store(&fi_copy_pure_eexist_left, 70);
+
+    tier_prefetch_batch_t *b2 = NULL;
+    CHECK(tier_arena_prefetch_batch(a, &single_pg, 1u, &b2) == 0 && b2 != NULL, "FI-22B submit failed");
+    int rc2 = tier_arena_wait_batch(a, b2, 15ULL * 1000000000ULL);
+    tier_arena_release_batch(a, b2);
+    int hits_b = atomic_load(&fi_copy_pure_eexist_hits);
+    CHECK(hits_b == 65, "FI-22B vacuous: expected 65 per-page retries before exhaustion, got %d", hits_b);
+    CHECK(rc2 == -EBUSY, "FI-22B FAIL: expected -EBUSY (%d) on retry exhaustion, got %d", -EBUSY, rc2);
+
+    fi_reset_all();
+    tier_arena_stats_t st;
+    tier_arena_get_stats(a, &st);
+    CHECK(st.io_errors == 0, "FI-22 unexpected io_errors=%" PRIu64, st.io_errors);
+    CHECK(tier_arena_destroy_checked(a) == 0, "FI-22 destroy failed");
+    fi_clear_tracked_paths();
+    printf("  [PASS] FI-22 (Finding 4): 80 distinct-page -EAGAIN batch rc=0 (hits=%d); 65 same-page retries rc=-EBUSY (hits=%d, io_errors=0)\n",
+           hits_a, hits_b);
+}
+
 int main(int argc, char **argv) {
     char default_dir[384];
     const char *dir = (argc > 1) ? argv[1] : nvfolio_default_cache_dir(default_dir, sizeof(default_dir));
@@ -3953,9 +4056,10 @@ int main(int argc, char **argv) {
     RUN_FI("FI-19", test_fi19_r3_madv_pageout_and_pagemap_eio);
     RUN_FI("FI-20", test_fi20_r4_wp_copy_partial_unmap_no_loss);
     RUN_FI("FI-21", test_fi21_phase1_c1_m1_m2_m3_m5);
+    RUN_FI("FI-22", test_fi22_f4_batch_per_page_retries_and_ebusy);
 #undef RUN_FI
     alarm(0);
     fi_wcqe_free_buffers();
-    printf("ALL 21 FAULT-INJECTION GATES PASSED.\n");
+    printf("ALL 22 FAULT-INJECTION GATES PASSED.\n");
     return 0;
 }

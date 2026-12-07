@@ -129,6 +129,8 @@ struct predictor {
     pred_policy_t      policy;
     uint64_t           num_pages, tick, access_ticks;
     uint32_t           max_depth, default_depth, rng_state, dram_est_quanta;
+    uint32_t           tid_mask, dcpt_mask, bingo_agt_mask, bingo_pht_mask;
+    uint32_t           evict_mask, rdp_mask, optgen_mask;
     tid_ctx_t         *tid_table;
     dcpt_entry_t      *dcpt_table;
     bingo_agt_t       *bingo_agt;
@@ -246,7 +248,7 @@ static void dcpt_update_key(predictor_t *pred, uint64_t key_hash, int64_t next_d
     if (!pred->dcpt_table || next_d == 0 || next_d > INT32_MAX || next_d < INT32_MIN) return;
     int32_t nd = (int32_t)next_d;
     uint32_t tag = dcpt_tag32(key_hash);
-    dcpt_entry_t *base = &pred->dcpt_table[(key_hash & (DCPT_SETS - 1u)) * DCPT_WAYS];
+    dcpt_entry_t *base = &pred->dcpt_table[(key_hash & pred->dcpt_mask) * DCPT_WAYS];
 
     for (uint32_t w = 0; w < DCPT_WAYS; w++) {
         dcpt_entry_t *e = &base[w];
@@ -280,7 +282,7 @@ static void dcpt_update_key(predictor_t *pred, uint64_t key_hash, int64_t next_d
 static int dcpt_lookup_key(const predictor_t *pred, uint64_t key_hash, dcpt_hit_t *out) {
     if (!pred->dcpt_table) return 0;
     uint32_t tag = dcpt_tag32(key_hash);
-    const dcpt_entry_t *base = &pred->dcpt_table[(key_hash & (DCPT_SETS - 1u)) * DCPT_WAYS];
+    const dcpt_entry_t *base = &pred->dcpt_table[(key_hash & pred->dcpt_mask) * DCPT_WAYS];
     for (uint32_t w = 0; w < DCPT_WAYS; w++) {
         const dcpt_entry_t *e = &base[w];
         if (e->tag == tag && e->conf1 >= 2u && e->d1 != 0) {
@@ -364,7 +366,7 @@ static inline uint64_t bingo_tag48(uint64_t h) { uint64_t t = h >> 16; return t 
 static void bingo_pht_commit(predictor_t *pred, uint64_t event_hash, uint64_t fmask) {
     if (!pred->bingo_pht || fmask == 0) return;
     uint64_t tag48 = bingo_tag48(event_hash);
-    bingo_pht_entry_t *base = &pred->bingo_pht[(event_hash & (BINGO_PHT_SETS - 1u)) * BINGO_PHT_WAYS];
+    bingo_pht_entry_t *base = &pred->bingo_pht[(event_hash & pred->bingo_pht_mask) * BINGO_PHT_WAYS];
     uint8_t now8 = (uint8_t)(pred->tick & 0xffu), max_age = 0;
     int victim = 0, have_occ = 0;
 
@@ -393,7 +395,7 @@ static inline void bingo_commit_agt(predictor_t *pred, const bingo_agt_t *a) {
 static void bingo_record_access(predictor_t *pred, uint64_t page_idx, int32_t rdelta) {
     if (!pred->bingo_agt) return;
     uint64_t rid = page_idx >> 6, bit = 1ULL << (page_idx & 63u);
-    bingo_agt_t *a = &pred->bingo_agt[mix64(rid) & (BINGO_AGT_SIZE - 1u)];
+    bingo_agt_t *a = &pred->bingo_agt[mix64(rid) & pred->bingo_agt_mask];
 
     if (a->touches > 0 && a->region_id == rid) {
         a->footprint_mask |= bit;
@@ -408,7 +410,7 @@ static void bingo_record_access(predictor_t *pred, uint64_t page_idx, int32_t rd
 static int bingo_pht_lookup(const predictor_t *pred, uint64_t event_hash, uint64_t *out_mask, uint8_t *out_conf) {
     if (!pred->bingo_pht) return 0;
     uint64_t tag48 = bingo_tag48(event_hash);
-    const bingo_pht_entry_t *base = &pred->bingo_pht[(event_hash & (BINGO_PHT_SETS - 1u)) * BINGO_PHT_WAYS];
+    const bingo_pht_entry_t *base = &pred->bingo_pht[(event_hash & pred->bingo_pht_mask) * BINGO_PHT_WAYS];
     for (uint32_t w = 0; w < BINGO_PHT_WAYS; w++) {
         const bingo_pht_entry_t *e = &base[w];
         if ((e->tag_meta >> 16) != tag48) continue;
@@ -629,8 +631,12 @@ static uint8_t bandit_choose_arm(predictor_t *pred, substream_t *s) {
 
 /* --- MOCKINGJAY-NVMe Eviction & Belady Reuse-Distance Tracker --- */
 
-static inline uint32_t evict_set_for(uint64_t pg) { return (uint32_t)(mix64(pg + 0x7f4a7c159e3779b9ULL) & (EVICT_SETS - 1u)); }
-static inline uint32_t rdp_idx_for(uint64_t pg)   { return (uint32_t)(mix64(pg >> 6) & (RDP_SIZE - 1u)); }
+static inline uint32_t evict_set_for(const predictor_t *pred, uint64_t pg) {
+    return (uint32_t)(mix64(pg + 0x7f4a7c159e3779b9ULL) & pred->evict_mask);
+}
+static inline uint32_t rdp_idx_for(const predictor_t *pred, uint64_t pg) {
+    return (uint32_t)(mix64(pg >> 6) & pred->rdp_mask);
+}
 static inline int evict_find_slot(const evict_entry_t *base, uint64_t pg) {
     return ((base[0].flags & EVICT_FLAG_VALID) && base[0].page_idx == pg) ? 0 :
            ((base[1].flags & EVICT_FLAG_VALID) && base[1].page_idx == pg) ? 1 : -1;
@@ -640,12 +646,13 @@ static void mockingjay_record_access(predictor_t *pred, uint64_t page_idx, int i
     if (!pred->evict_tab || !pred->rdp_table || !pred->optgen_occ) return;
     pred->access_ticks++;
     uint32_t q_now = (uint32_t)(pred->access_ticks >> 4);
-    evict_entry_t *base = &pred->evict_tab[evict_set_for(page_idx) * EVICT_WAYS];
+    evict_entry_t *base = &pred->evict_tab[evict_set_for(pred, page_idx) * EVICT_WAYS];
 
     if ((pred->access_ticks & 16383ULL) == 0ULL) {
-        uint32_t age_set = (uint32_t)((pred->access_ticks >> 14) & (EVICT_SETS - 1u));
-        for (uint32_t s = 0; s < 64u; s++) {
-            uint32_t idx = ((age_set + s) & (EVICT_SETS - 1u)) * EVICT_WAYS;
+        uint32_t age_set = (uint32_t)((pred->access_ticks >> 14) & pred->evict_mask);
+        uint32_t age_n = min_u32(64u, pred->evict_mask + 1u);
+        for (uint32_t s = 0; s < age_n; s++) {
+            uint32_t idx = ((age_set + s) & pred->evict_mask) * EVICT_WAYS;
             pred->evict_tab[idx].hit_count >>= 1;
             pred->evict_tab[idx + 1u].hit_count >>= 1;
         }
@@ -663,7 +670,7 @@ static void mockingjay_record_access(predictor_t *pred, uint64_t page_idx, int i
                              EVICT_FLAG_LRU | (is_prefetchable ? EVICT_FLAG_PREFETCHABLE : 0u));
         base[slot ^ 1].flags &= (uint8_t)~EVICT_FLAG_LRU;
 
-        rdp_entry_t *rdp = &pred->rdp_table[rdp_idx_for(page_idx)];
+        rdp_entry_t *rdp = &pred->rdp_table[rdp_idx_for(pred, page_idx)];
         rdp->est_reuse_q = rdp->samples ? ewma_u16(rdp->est_reuse_q, r_obs, 3u) : r_obs;
         if (rdp->samples < 255u) rdp->samples++;
 
@@ -673,10 +680,10 @@ static void mockingjay_record_access(predictor_t *pred, uint64_t page_idx, int i
             uint32_t span = min_u32(dq, 32u);
             friendly = 1;
             for (uint32_t step = 0; step < span; step++) {
-                if (pred->optgen_occ[(q_now - step) & (OPTGEN_SIZE - 1u)] >= cap_q) { friendly = 0; break; }
+                if (pred->optgen_occ[(q_now - step) & pred->optgen_mask] >= cap_q) { friendly = 0; break; }
             }
             if (friendly) {
-                for (uint32_t step = 0; step < span; step++) pred->optgen_occ[(q_now - step) & (OPTGEN_SIZE - 1u)]++;
+                for (uint32_t step = 0; step < span; step++) pred->optgen_occ[(q_now - step) & pred->optgen_mask]++;
             }
         }
         if (friendly) { if (rdp->friendly_cnt < 15u) rdp->friendly_cnt++; }
@@ -693,13 +700,13 @@ static void mockingjay_record_access(predictor_t *pred, uint64_t page_idx, int i
     uint16_t seed_reuse = 1024u;
     if ((pred->access_ticks & 7ULL) == 0ULL) {
         if ((base[v].flags & EVICT_FLAG_VALID) && base[v].hit_count <= 1u) {
-            rdp_entry_t *old_rdp = &pred->rdp_table[rdp_idx_for(base[v].page_idx)];
+            rdp_entry_t *old_rdp = &pred->rdp_table[rdp_idx_for(pred, base[v].page_idx)];
             old_rdp->est_reuse_q = ewma_u16(old_rdp->est_reuse_q, 4096u, 3u);
             if (old_rdp->friendly_cnt > 0) old_rdp->friendly_cnt--;
         }
-        const rdp_entry_t *rdp = &pred->rdp_table[rdp_idx_for(page_idx)];
+        const rdp_entry_t *rdp = &pred->rdp_table[rdp_idx_for(pred, page_idx)];
         if (rdp->samples >= 2u) seed_reuse = rdp->est_reuse_q;
-        pred->optgen_occ[q_now & (OPTGEN_SIZE - 1u)] = 0u;
+        pred->optgen_occ[q_now & pred->optgen_mask] = 0u;
     }
     base[v] = (evict_entry_t){
         page_idx, q_now, seed_reuse, 1u,
@@ -711,7 +718,7 @@ static void mockingjay_record_access(predictor_t *pred, uint64_t page_idx, int i
 /* --- 2-Level TID + Spatial Sub-stream Management --- */
 
 static tid_ctx_t *get_or_alloc_tid(predictor_t *pred, uint32_t tid) {
-    tid_ctx_t *base = &pred->tid_table[(mix64(tid) & (TID_SETS - 1u)) * TID_WAYS];
+    tid_ctx_t *base = &pred->tid_table[(mix64(tid) & pred->tid_mask) * TID_WAYS];
     int lru = 0;
     for (uint32_t w = 0; w < TID_WAYS; w++) {
         if (base[w].valid && base[w].ptid == tid) { base[w].lru_stamp = pred->tick; return &base[w]; }
@@ -1071,8 +1078,18 @@ static inline tid_ctx_t *begin_tid_event(predictor_t *pred, uint32_t tid, int is
 predictor_t *predictor_create(pred_policy_t policy, uint64_t num_pages,
                               uint32_t max_depth, uint32_t table_bits) {
     if (!is_valid_policy(policy) || num_pages == 0 || num_pages > (uint64_t)INT64_MAX) return NULL;
-    if (table_bits < 10u) table_bits = 10u;
+    if (table_bits < 6u) table_bits = 6u;
     if (table_bits > 16u) table_bits = 16u; /* Hard cap: <= 12.5 MiB total RAM */
+
+    /* Keep table dimensions identical for table_bits >= 10; scale down compactly for 6..9 (tiny budgets). */
+    uint32_t shrink = (table_bits < 10u) ? (10u - table_bits) : 0u;
+    uint32_t tid_sets = TID_SETS >> shrink;
+    uint32_t dcpt_sets = (shrink > 0u) ? (DCPT_SETS >> (shrink + 1u)) : DCPT_SETS;
+    uint32_t bingo_agt_sz = BINGO_AGT_SIZE >> (shrink < 3u ? shrink : 3u);
+    uint32_t bingo_pht_sets = (shrink > 0u) ? (BINGO_PHT_SETS >> (shrink + 1u)) : BINGO_PHT_SETS;
+    uint32_t evict_sets = (shrink > 0u) ? (EVICT_SETS >> (shrink + 1u)) : EVICT_SETS;
+    uint32_t rdp_sz = (shrink > 0u) ? (RDP_SIZE >> (shrink + 2u)) : RDP_SIZE;
+    uint32_t optgen_sz = OPTGEN_SIZE >> shrink;
 
     size_t mem = 0;
     predictor_t *pred = alloc_aligned64_acct(1u, sizeof(*pred), &mem);
@@ -1081,22 +1098,29 @@ predictor_t *predictor_create(pred_policy_t policy, uint64_t num_pages,
     pred->policy = policy; pred->num_pages = num_pages; pred->max_depth = max_depth; pred->rng_state = 0x9e3779b9u;
     pred->default_depth = (policy == PRED_POLICY_NONE) ? 0u :
                           (policy == PRED_POLICY_READAHEAD) ? max_depth : min_u32(max_depth, 4u);
+    pred->tid_mask = tid_sets - 1u;
+    pred->dcpt_mask = dcpt_sets - 1u;
+    pred->bingo_agt_mask = bingo_agt_sz - 1u;
+    pred->bingo_pht_mask = bingo_pht_sets - 1u;
+    pred->evict_mask = evict_sets - 1u;
+    pred->rdp_mask = rdp_sz - 1u;
+    pred->optgen_mask = optgen_sz - 1u;
     uint64_t est_q = (num_pages / 4ULL) >> 4;
-    pred->dram_est_quanta = (uint32_t)(est_q < 16ULL ? 16ULL : (est_q >= OPTGEN_SIZE ? OPTGEN_SIZE - 1u : est_q));
+    pred->dram_est_quanta = (uint32_t)(est_q < 16ULL ? 16ULL : (est_q >= optgen_sz ? optgen_sz - 1u : est_q));
 
-    pred->tid_table = alloc_aligned64_acct(TID_SETS * TID_WAYS, sizeof(tid_ctx_t), &mem);
+    pred->tid_table = alloc_aligned64_acct((size_t)tid_sets * TID_WAYS, sizeof(tid_ctx_t), &mem);
     if (!pred->tid_table) { predictor_destroy(pred); return NULL; }
 
     if (is_hybrid_policy(policy)) {
         uint32_t igm1_sets = 1u << (table_bits + 1u);
         uint32_t igm2_sets = min_u32(1u << (table_bits - 1u), IGM2_MAX_SETS);
-        pred->dcpt_table = alloc_aligned64_acct(DCPT_SETS * DCPT_WAYS, sizeof(dcpt_entry_t), &mem);
-        pred->bingo_agt  = alloc_aligned64_acct(BINGO_AGT_SIZE, sizeof(bingo_agt_t), &mem);
-        pred->bingo_pht  = alloc_aligned64_acct(BINGO_PHT_SETS * BINGO_PHT_WAYS, sizeof(bingo_pht_entry_t), &mem);
+        pred->dcpt_table = alloc_aligned64_acct((size_t)dcpt_sets * DCPT_WAYS, sizeof(dcpt_entry_t), &mem);
+        pred->bingo_agt  = alloc_aligned64_acct(bingo_agt_sz, sizeof(bingo_agt_t), &mem);
+        pred->bingo_pht  = alloc_aligned64_acct((size_t)bingo_pht_sets * BINGO_PHT_WAYS, sizeof(bingo_pht_entry_t), &mem);
         pred->bandit_q   = alloc_aligned64_acct(BANDIT_TILINGS * BANDIT_TILES * BANDIT_ARMS, sizeof(int16_t), &mem);
-        pred->evict_tab  = alloc_aligned64_acct(EVICT_SETS * EVICT_WAYS, sizeof(evict_entry_t), &mem);
-        pred->rdp_table  = alloc_aligned64_acct(RDP_SIZE, sizeof(rdp_entry_t), &mem);
-        pred->optgen_occ = alloc_aligned64_acct(OPTGEN_SIZE, sizeof(uint32_t), &mem);
+        pred->evict_tab  = alloc_aligned64_acct((size_t)evict_sets * EVICT_WAYS, sizeof(evict_entry_t), &mem);
+        pred->rdp_table  = alloc_aligned64_acct(rdp_sz, sizeof(rdp_entry_t), &mem);
+        pred->optgen_occ = alloc_aligned64_acct(optgen_sz, sizeof(uint32_t), &mem);
         if (!pred->dcpt_table || !pred->bingo_agt || !pred->bingo_pht ||
             !igm4_init(&pred->igm1, igm1_sets, &mem) || !igm4_init(&pred->igm2, igm2_sets, &mem) ||
             !pred->bandit_q || !pred->evict_tab || !pred->rdp_table || !pred->optgen_occ) {
@@ -1313,7 +1337,7 @@ void predictor_note_hit(predictor_t *pred, uint32_t tid, uint64_t page_idx, int 
 
 float predictor_stream_dirty_ratio(const predictor_t *pred, uint32_t tid) {
     if (!pred || !pred->tid_table) return 0.0f;
-    const tid_ctx_t *base = &pred->tid_table[(mix64(tid) & (TID_SETS - 1u)) * TID_WAYS];
+    const tid_ctx_t *base = &pred->tid_table[(mix64(tid) & pred->tid_mask) * TID_WAYS];
     for (uint32_t w = 0; w < TID_WAYS; w++) {
         if (base[w].valid && base[w].ptid == tid) {
             float r = (float)base[w].dirty_ewma / 1024.0f;
@@ -1326,8 +1350,8 @@ float predictor_stream_dirty_ratio(const predictor_t *pred, uint32_t tid) {
 int32_t predictor_evict_priority(const predictor_t *pred, uint64_t page_idx) {
     if (!pred || page_idx >= pred->num_pages || !pred->evict_tab || !pred->rdp_table) return 0;
     uint32_t q_now = (uint32_t)(pred->access_ticks >> 4);
-    const evict_entry_t *base = &pred->evict_tab[evict_set_for(page_idx) * EVICT_WAYS];
-    const rdp_entry_t *rdp = &pred->rdp_table[rdp_idx_for(page_idx)];
+    const evict_entry_t *base = &pred->evict_tab[evict_set_for(pred, page_idx) * EVICT_WAYS];
+    const rdp_entry_t *rdp = &pred->rdp_table[rdp_idx_for(pred, page_idx)];
 
     int slot = evict_find_slot(base, page_idx);
     if (slot >= 0) {
