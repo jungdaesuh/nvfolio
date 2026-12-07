@@ -147,12 +147,14 @@ int tier_arena_prefetch_batch(tier_arena_t *a,
                               tier_prefetch_batch_t **out_batch);
 
 /* Non-blocking batch completion query: returns 1 if done with status 0, 0 if still running,
- * or negative -errno (batch error status or -EINVAL on invalid arguments). */
+ * or negative -errno (batch error status such as -EBUSY on per-page capacity retry exhaustion,
+ * -EIO on backing/sticky data-loss error, -ECANCELED on destroy, or -EINVAL on invalid args). */
 int tier_arena_poll_batch(tier_arena_t *a, tier_prefetch_batch_t *batch);
 
 /* Wait for batch completion up to timeout_ns (CLOCK_MONOTONIC; 0=poll, UINT64_MAX=infinite).
  * Safe against concurrent tier_arena_destroy() (wakes with -ECANCELED instead of hanging).
- * Returns 0 on success, -ETIMEDOUT on timeout, or negative -errno on failure. */
+ * Returns 0 on success, -ETIMEDOUT on timeout, -EBUSY if per-page transient capacity retries
+ * were exhausted, or another negative -errno on backing/fatal failure. */
 int tier_arena_wait_batch(tier_arena_t *a,
                           tier_prefetch_batch_t *batch,
                           uint64_t timeout_ns);
