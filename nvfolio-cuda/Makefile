@@ -41,17 +41,20 @@ $(IO_ENGINE_OBJ): $(IO_ENGINE_SRC) $(IO_ENGINE_HDR)
 nvfolio_cuda.o: nvfolio_cuda.c nvfolio_cuda.h $(IO_ENGINE_HDR)
 	$(CC) $(CFLAGS) $(CUFILE_CFLAGS) -c nvfolio_cuda.c -o $@
 
+nvfolio_cuda_test.o: nvfolio_cuda.c nvfolio_cuda.h $(IO_ENGINE_HDR)
+	$(CC) $(CFLAGS) $(CUFILE_CFLAGS) -DNVFOLIO_TEST_HOOKS=1 -c nvfolio_cuda.c -o $@
+
 libnvfolio_cuda.a: nvfolio_cuda.o $(IO_ENGINE_OBJ)
 	$(AR) rcs $@ $^
 
-test_nvfolio_cuda: test_nvfolio_cuda.cu nvfolio_cuda.h nvfolio_cuda.o $(IO_ENGINE_OBJ)
-	$(NVCC) $(NVCC_FLAGS) $(CUFILE_NVCC_FLAGS) test_nvfolio_cuda.cu nvfolio_cuda.o $(IO_ENGINE_OBJ) \
+test_nvfolio_cuda: test_nvfolio_cuda.cu nvfolio_cuda.h nvfolio_cuda_test.o $(IO_ENGINE_OBJ)
+	$(NVCC) $(NVCC_FLAGS) $(CUFILE_NVCC_FLAGS) -DNVFOLIO_TEST_HOOKS=1 test_nvfolio_cuda.cu nvfolio_cuda_test.o $(IO_ENGINE_OBJ) \
 		-o $@ $(LDFLAGS)
 
 check-cxx17: nvfolio_cuda.h $(IO_ENGINE_HDR)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -fsyntax-only -I$(CUDA_PATH)/include -I.. -x c++ nvfolio_cuda.h
 
 clean:
-	rm -f $(IO_ENGINE_OBJ) nvfolio_cuda.o *.d libnvfolio_cuda.a test_nvfolio_cuda
+	rm -f $(IO_ENGINE_OBJ) nvfolio_cuda.o nvfolio_cuda_test.o *.d libnvfolio_cuda.a test_nvfolio_cuda
 
--include $(IO_ENGINE_OBJ:.o=.d) nvfolio_cuda.d
+-include $(IO_ENGINE_OBJ:.o=.d) nvfolio_cuda.d nvfolio_cuda_test.d
