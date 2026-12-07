@@ -1330,6 +1330,643 @@ static void test_11_f8_release_during_loading(const char *test_dir) {
            ", zero underflow, 1-slot pool healthy)\n", einval_hits);
 }
 
+/* ---------- Test 12 (2A): pool_warm Propagates -EIO on In-Flight POOL_SLOT_LOADING ---------- */
+
+static void test_12_2a_pool_warm_loading_eio(const char *test_dir) {
+    const uint64_t num_pages = 8;
+    const uint64_t valid_pages = 4;
+    const size_t page_size = 65536;
+    const size_t delay_pages = 128; /* 8 MiB direct load to keep worker busy while queuing */
+
+    char path[512];
+    make_test_path(path, sizeof(path), test_dir, "t12_2a_eio");
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = path;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = 4;
+    cfg.staging_slots = 4;
+    cfg.queue_depth = 32;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0, "2A create failed");
+
+    uint64_t *d_scratch = NULL;
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_scratch, delay_pages * page_size));
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    launch_fill(d_scratch, valid_pages, page_size, 0, 120ULL, (cudaStream_t)0);
+    nvfolio_cuda_xfer_t seed_xfers[4];
+    for (uint64_t i = 0; i < valid_pages; i++) {
+        seed_xfers[i].page_idx = i;
+        seed_xfers[i].dev_ptr = (uint8_t *)d_scratch + (size_t)i * page_size;
+    }
+    nvfolio_cuda_batch_t *bs = NULL;
+    CHECK_COND(nvfolio_cuda_submit_store(ctx, seed_xfers, valid_pages, &bs) == 0,
+               "2A seed store failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, bs) == 0, "2A seed wait failed");
+    nvfolio_cuda_release_batch(ctx, bs);
+
+    CHECK_COND(truncate(path, (off_t)(valid_pages * page_size)) == 0,
+               "2A truncate failed: %s", strerror(errno));
+
+    nvfolio_cuda_xfer_t delay_xfers[128];
+    for (size_t i = 0; i < delay_pages; i++) {
+        delay_xfers[i].page_idx = i % valid_pages;
+        delay_xfers[i].dev_ptr = (uint8_t *)d_scratch + i * page_size;
+    }
+
+    uint64_t inflight_observed = 0;
+    for (int attempt = 0; attempt < 8 && inflight_observed == 0; attempt++) {
+        nvfolio_cuda_batch_t *b_d1 = NULL, *b_d2 = NULL, *b_pf = NULL;
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d1) == 0,
+                   "2A delay load 1 failed");
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d2) == 0,
+                   "2A delay load 2 failed");
+
+        uint64_t pg7 = 7;
+        CHECK_COND(nvfolio_cuda_pool_prefetch_async(ctx, &pg7, 1, &b_pf) == 0 && b_pf != NULL,
+                   "2A prefetch_async({7}) failed");
+        if (nvfolio_cuda_poll_batch(ctx, b_pf) == 0) {
+            inflight_observed++;
+        }
+
+        const uint64_t warm_pair[2] = {7, 1};
+        int warm_rc = nvfolio_cuda_pool_warm(ctx, warm_pair, 2);
+        int pf_rc = nvfolio_cuda_wait_batch(ctx, b_pf);
+        nvfolio_cuda_release_batch(ctx, b_pf);
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d1) == 0, "2A delay 1 wait failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d2) == 0, "2A delay 2 wait failed");
+        nvfolio_cuda_release_batch(ctx, b_d1);
+        nvfolio_cuda_release_batch(ctx, b_d2);
+
+        CHECK_COND(pf_rc == -EIO, "2A expected pf_rc=-EIO, got %d", pf_rc);
+        CHECK_COND(warm_rc == -EIO,
+                   "2A FAIL: pool_warm({7,1}) swallowed -EIO on in-flight target (got %d)", warm_rc);
+    }
+    CHECK_COND(inflight_observed >= 1,
+               "2A test failed to observe b_pf in-flight before pool_warm (vacuous)");
+
+    /* Sibling valid page 1 must be cleanly resident & bit-exact after the -EIO return. */
+    void *ptr1 = NULL;
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &ptr1) == 0 && ptr1 != NULL,
+               "2A post-EIO acquire(1) failed");
+    CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+    launch_verify((const uint64_t *)ptr1, 1, page_size, 1, 120ULL, d_errs, (cudaStream_t)0);
+    unsigned long long h_errs = 0ULL;
+    CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+    CHECK_COND(h_errs == 0ULL, "2A page 1 verify had %llu mismatches", h_errs);
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "2A release(1) failed");
+
+    CHECK_CUDA(cudaFree(d_errs));
+    CHECK_CUDA(cudaFree(d_scratch));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 12 (2A): pool_warm propagates -EIO on in-flight POOL_SLOT_LOADING target "
+           "(inflight_observed=%" PRIu64 ")\n", inflight_observed);
+}
+
+/* ---------- Test 13 (2B): pool_warm Waits Through Concurrent POOL_SLOT_EVICTING ---------- */
+
+typedef struct {
+    nvfolio_cuda_t *ctx;
+    uint64_t page_idx;
+    void *dev_ptr;
+    int rc;
+    int done;
+} t2b_acq_arg_t;
+
+static void *t2b_acq_thread(void *p) {
+    t2b_acq_arg_t *a = (t2b_acq_arg_t *)p;
+    a->rc = nvfolio_cuda_pool_acquire(a->ctx, a->page_idx, 0, &a->dev_ptr);
+    __atomic_store_n(&a->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_13_2b_pool_warm_waits_evicting(const char *test_dir) {
+    const uint64_t num_pages = 16;
+    const uint64_t pool_pages = 3;
+    const size_t page_size = 65536;
+    const size_t delay_pages = 128; /* 8 MiB delay batch to keep worker occupied during eviction */
+
+    char path[512];
+    make_test_path(path, sizeof(path), test_dir, "t13_2b_evict");
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = path;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = pool_pages;
+    cfg.staging_slots = 4;
+    cfg.queue_depth = 32;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0, "2B create failed");
+
+    uint64_t *d_scratch = NULL;
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_scratch, delay_pages * page_size));
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    launch_fill(d_scratch, num_pages, page_size, 0, 130ULL, (cudaStream_t)0);
+    nvfolio_cuda_xfer_t seed_xfers[16];
+    for (uint64_t i = 0; i < num_pages; i++) {
+        seed_xfers[i].page_idx = i;
+        seed_xfers[i].dev_ptr = (uint8_t *)d_scratch + (size_t)i * page_size;
+    }
+    nvfolio_cuda_batch_t *bs = NULL;
+    CHECK_COND(nvfolio_cuda_submit_store(ctx, seed_xfers, num_pages, &bs) == 0,
+               "2B seed store failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, bs) == 0, "2B seed wait failed");
+    nvfolio_cuda_release_batch(ctx, bs);
+
+    nvfolio_cuda_xfer_t delay_xfers[128];
+    for (size_t i = 0; i < delay_pages; i++) {
+        delay_xfers[i].page_idx = 4 + (i % 12);
+        delay_xfers[i].dev_ptr = (uint8_t *)d_scratch + i * page_size;
+    }
+
+    uint64_t evicting_observed = 0;
+    for (int attempt = 0; attempt < 8 && evicting_observed == 0; attempt++) {
+        /* Slot 0: dirty unacquired page 0 (gen=131+attempt); Slots 1,2: pinned pages 1,2. */
+        void *p0 = NULL, *p1 = NULL, *p2 = NULL;
+        uint64_t dirty_gen = 131ULL + (uint64_t)attempt;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 1, &p0) == 0 && p0 != NULL,
+                   "2B acquire(0, write) failed");
+        launch_fill((uint64_t *)p0, 1, page_size, 0, dirty_gen, (cudaStream_t)0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "2B release(0) failed");
+
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &p1) == 0 && p1 != NULL,
+                   "2B pin(1) failed");
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 2, 0, &p2) == 0 && p2 != NULL,
+                   "2B pin(2) failed");
+
+        /* Occupy worker with delay batches before Thread 1 submits page 0's eviction store. */
+        nvfolio_cuda_batch_t *b_d1 = NULL, *b_d2 = NULL;
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d1) == 0,
+                   "2B delay load 1 failed");
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d2) == 0,
+                   "2B delay load 2 failed");
+
+        nvfolio_cuda_stats_t s_before;
+        CHECK_COND(nvfolio_cuda_get_stats(ctx, &s_before) == 0, "2B stats before failed");
+
+        t2b_acq_arg_t arg;
+        memset(&arg, 0, sizeof(arg));
+        arg.ctx = ctx;
+        arg.page_idx = 3;
+        pthread_t thr;
+        CHECK_COND(pthread_create(&thr, NULL, t2b_acq_thread, &arg) == 0,
+                   "2B pthread_create failed");
+
+        /* Wait until Thread 1 has submitted page 0's eviction writeback store. */
+        nvfolio_cuda_stats_t s_mid;
+        do {
+            CHECK_COND(nvfolio_cuda_get_stats(ctx, &s_mid) == 0, "2B stats mid failed");
+            if (s_mid.stores_submitted > s_before.stores_submitted) break;
+            sched_yield();
+        } while (!__atomic_load_n(&arg.done, __ATOMIC_ACQUIRE));
+
+        /* Release page 2 so a slot is available for pool_warm({0}) once eviction finishes. */
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 2) == 0, "2B release(2) failed");
+
+        CHECK_COND(nvfolio_cuda_get_stats(ctx, &s_mid) == 0, "2B stats pre-warm failed");
+        int in_evicting = (s_mid.stores_submitted > s_before.stores_submitted &&
+                           s_mid.pool_dirty_writebacks == s_before.pool_dirty_writebacks);
+
+        uint64_t pg0 = 0;
+        int warm_rc = nvfolio_cuda_pool_warm(ctx, &pg0, 1);
+
+        nvfolio_cuda_stats_t s_after_warm;
+        CHECK_COND(nvfolio_cuda_get_stats(ctx, &s_after_warm) == 0, "2B stats after warm failed");
+
+        CHECK_COND(pthread_join(thr, NULL) == 0, "2B pthread_join failed");
+        CHECK_COND(arg.rc == 0 && arg.dev_ptr != NULL, "2B acquire(3) failed rc=%d", arg.rc);
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 3) == 0, "2B release(3) failed");
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "2B release(1) failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d1) == 0, "2B delay 1 wait failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d2) == 0, "2B delay 2 wait failed");
+        nvfolio_cuda_release_batch(ctx, b_d1);
+        nvfolio_cuda_release_batch(ctx, b_d2);
+
+        CHECK_COND(warm_rc == 0, "2B pool_warm({0}) returned rc=%d (expected 0)", warm_rc);
+
+        if (in_evicting) {
+            evicting_observed++;
+            CHECK_COND(s_after_warm.pool_dirty_writebacks > s_before.pool_dirty_writebacks,
+                       "2B FAIL: pool_warm returned before page 0 eviction finished!");
+        }
+
+        /* Page 0 MUST now be a VRAM hit holding dirty_gen bit-exact! */
+        nvfolio_cuda_stats_t s_hit0, s_hit1;
+        CHECK_COND(nvfolio_cuda_get_stats(ctx, &s_hit0) == 0, "2B stats hit0 failed");
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0) == 0 && p0 != NULL,
+                   "2B post-warm acquire(0) failed");
+        CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+        launch_verify((const uint64_t *)p0, 1, page_size, 0, dirty_gen, d_errs, (cudaStream_t)0);
+        unsigned long long h_errs = 0ULL;
+        CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+        CHECK_COND(h_errs == 0ULL, "2B page 0 dirty_gen verify had %llu mismatches", h_errs);
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "2B post-warm release(0) failed");
+        CHECK_COND(nvfolio_cuda_get_stats(ctx, &s_hit1) == 0, "2B stats hit1 failed");
+        CHECK_COND(s_hit1.pool_misses == s_hit0.pool_misses &&
+                   s_hit1.pool_hits == s_hit0.pool_hits + 1,
+                   "2B FAIL: page 0 missed after pool_warm({0}) (misses+=%" PRIu64 ")",
+                   s_hit1.pool_misses - s_hit0.pool_misses);
+    }
+    CHECK_COND(evicting_observed >= 1,
+               "2B test failed to observe POOL_SLOT_EVICTING window (vacuous)");
+
+    /* Also confirm pool_warm returns -ENOSPC when every slot is user-pinned. */
+    void *pins[3] = {NULL, NULL, NULL};
+    for (uint64_t p = 0; p < 3; p++) {
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, p, 0, &pins[p]) == 0, "2B all-pin acquire failed");
+    }
+    uint64_t cold_pg = 9;
+    CHECK_COND(nvfolio_cuda_pool_warm(ctx, &cold_pg, 1) == -ENOSPC,
+               "2B pool_warm on fully user-pinned pool must return -ENOSPC");
+    for (uint64_t p = 0; p < 3; p++) {
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, p) == 0, "2B all-pin release failed");
+    }
+
+    CHECK_CUDA(cudaFree(d_errs));
+    CHECK_CUDA(cudaFree(d_scratch));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 13 (2B): pool_warm waits through POOL_SLOT_EVICTING + reloads bit-exact "
+           "(evicting_observed=%" PRIu64 ")\n", evicting_observed);
+}
+
+/* ---------- Test 14 (2C): internal_pin_count Isolation During Warm & Flush Writeback ---------- */
+
+typedef struct {
+    nvfolio_cuda_t *ctx;
+    uint64_t pages[2];
+    int rc;
+    int done;
+} t2c_warm_arg_t;
+
+static void *t2c_warm_thread(void *p) {
+    t2c_warm_arg_t *w = (t2c_warm_arg_t *)p;
+    w->rc = nvfolio_cuda_pool_warm(w->ctx, w->pages, 2);
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+typedef struct {
+    nvfolio_cuda_t *ctx;
+    int rc;
+    int done;
+} t2c_flush_arg_t;
+
+static void *t2c_flush_thread(void *p) {
+    t2c_flush_arg_t *f = (t2c_flush_arg_t *)p;
+    f->rc = nvfolio_cuda_pool_flush(f->ctx);
+    __atomic_store_n(&f->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_14_2c_internal_pin_isolation(const char *test_dir) {
+    const uint64_t num_pages = 8;
+    const uint64_t pool_pages = 2;
+    const size_t page_size = 65536;
+    const size_t delay_pages = 128; /* 8 MiB delay batch to stretch writeback window */
+
+    char path[512];
+    make_test_path(path, sizeof(path), test_dir, "t14_2c_pin");
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = path;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = pool_pages;
+    cfg.staging_slots = 4;
+    cfg.queue_depth = 32;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0, "2C create failed");
+
+    uint64_t *d_scratch = NULL;
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_scratch, delay_pages * page_size));
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    launch_fill(d_scratch, num_pages, page_size, 0, 140ULL, (cudaStream_t)0);
+    nvfolio_cuda_xfer_t seed_xfers[8];
+    for (uint64_t i = 0; i < num_pages; i++) {
+        seed_xfers[i].page_idx = i;
+        seed_xfers[i].dev_ptr = (uint8_t *)d_scratch + (size_t)i * page_size;
+    }
+    nvfolio_cuda_batch_t *bs = NULL;
+    CHECK_COND(nvfolio_cuda_submit_store(ctx, seed_xfers, num_pages, &bs) == 0,
+               "2C seed store failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, bs) == 0, "2C seed wait failed");
+    nvfolio_cuda_release_batch(ctx, bs);
+
+    nvfolio_cuda_xfer_t delay_xfers[128];
+    for (size_t i = 0; i < delay_pages; i++) {
+        delay_xfers[i].page_idx = 4 + (i % 4);
+        delay_xfers[i].dev_ptr = (uint8_t *)d_scratch + i * page_size;
+    }
+
+    /* Part A: Race mark_dirty(0) / release(0) during pool_warm({0, 2}) dirty victim writeback. */
+    uint64_t mid_wb_checks = 0;
+    for (int attempt = 0; attempt < 8 && mid_wb_checks == 0; attempt++) {
+        void *ptr = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &ptr) == 0, "2C acq(0) failed");
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "2C rel(0) failed");
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 1, &ptr) == 0, "2C acq(1,w) failed");
+        launch_fill((uint64_t *)ptr, 1, page_size, 1, 141ULL + (uint64_t)attempt, (cudaStream_t)0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "2C rel(1) failed");
+
+        CHECK_COND(nvfolio_cuda_pool_mark_dirty(ctx, 0) == -EINVAL, "2C base md(0) must fail");
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == -EINVAL, "2C base rel(0) must fail");
+
+        nvfolio_cuda_batch_t *b_d1 = NULL, *b_d2 = NULL;
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d1) == 0,
+                   "2C delay load 1 failed");
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d2) == 0,
+                   "2C delay load 2 failed");
+
+        nvfolio_cuda_stats_t s0;
+        CHECK_COND(nvfolio_cuda_get_stats(ctx, &s0) == 0, "2C stats0 failed");
+
+        t2c_warm_arg_t warg;
+        memset(&warg, 0, sizeof(warg));
+        warg.ctx = ctx;
+        warg.pages[0] = 0;
+        warg.pages[1] = 2;
+        pthread_t thr;
+        CHECK_COND(pthread_create(&thr, NULL, t2c_warm_thread, &warg) == 0,
+                   "2C warm pthread_create failed");
+
+        while (!__atomic_load_n(&warg.done, __ATOMIC_ACQUIRE)) {
+            nvfolio_cuda_stats_t sm;
+            CHECK_COND(nvfolio_cuda_get_stats(ctx, &sm) == 0, "2C stats mid failed");
+            int in_wb = (sm.stores_submitted > s0.stores_submitted &&
+                         sm.pool_dirty_writebacks == s0.pool_dirty_writebacks);
+            int rmd = nvfolio_cuda_pool_mark_dirty(ctx, 0);
+            int rrel = nvfolio_cuda_pool_release(ctx, 0);
+            CHECK_COND(rmd == -EINVAL,
+                       "2C FAIL: unacquired mark_dirty(0) returned %d during warm writeback!", rmd);
+            CHECK_COND(rrel == -EINVAL,
+                       "2C FAIL: unacquired release(0) returned %d during warm writeback!", rrel);
+            if (in_wb) mid_wb_checks++;
+            sched_yield();
+        }
+        CHECK_COND(pthread_join(thr, NULL) == 0, "2C warm pthread_join failed");
+        CHECK_COND(warg.rc == 0, "2C pool_warm({0,2}) failed rc=%d", warg.rc);
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d1) == 0, "2C delay 1 wait failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d2) == 0, "2C delay 2 wait failed");
+        nvfolio_cuda_release_batch(ctx, b_d1);
+        nvfolio_cuda_release_batch(ctx, b_d2);
+    }
+    CHECK_COND(mid_wb_checks >= 1,
+               "2C test failed to observe mid-warm-writeback window (vacuous)");
+
+    /* Verify BOTH slots in the 2-slot pool remain evictable (zero pin_count underflow/wedge). */
+    void *p3 = NULL, *p4 = NULL;
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 3, 0, &p3) == 0 && p3 != NULL,
+               "2C post-warm acquire(3) failed");
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 4, 0, &p4) == 0 && p4 != NULL,
+               "2C post-warm acquire(4) failed (slot wedged with -ENOSPC?)");
+    CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+    launch_verify((const uint64_t *)p3, 1, page_size, 3, 140ULL, d_errs, (cudaStream_t)0);
+    launch_verify((const uint64_t *)p4, 1, page_size, 4, 140ULL, d_errs, (cudaStream_t)0);
+    unsigned long long h_errs = 0ULL;
+    CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+    CHECK_COND(h_errs == 0ULL, "2C post-warm verify had %llu mismatches", h_errs);
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 3) == 0, "2C rel(3) failed");
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 4) == 0, "2C rel(4) failed");
+
+    /* Part B (sibling): Race mark_dirty/release during nvfolio_cuda_pool_flush writeback. */
+    uint64_t mid_flush_checks = 0;
+    for (int attempt = 0; attempt < 8 && mid_flush_checks == 0; attempt++) {
+        void *p0 = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 1, &p0) == 0, "2C flush acq(0,w) failed");
+        launch_fill((uint64_t *)p0, 1, page_size, 0, 145ULL + (uint64_t)attempt, (cudaStream_t)0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "2C flush rel(0) failed");
+
+        nvfolio_cuda_batch_t *b_d1 = NULL, *b_d2 = NULL;
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d1) == 0,
+                   "2C flush delay 1 failed");
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d2) == 0,
+                   "2C flush delay 2 failed");
+
+        nvfolio_cuda_stats_t s0;
+        CHECK_COND(nvfolio_cuda_get_stats(ctx, &s0) == 0, "2C flush stats0 failed");
+
+        t2c_flush_arg_t farg;
+        memset(&farg, 0, sizeof(farg));
+        farg.ctx = ctx;
+        pthread_t thr;
+        CHECK_COND(pthread_create(&thr, NULL, t2c_flush_thread, &farg) == 0,
+                   "2C flush pthread_create failed");
+
+        while (!__atomic_load_n(&farg.done, __ATOMIC_ACQUIRE)) {
+            nvfolio_cuda_stats_t sm;
+            CHECK_COND(nvfolio_cuda_get_stats(ctx, &sm) == 0, "2C flush stats mid failed");
+            int in_fl = (sm.stores_submitted > s0.stores_submitted &&
+                         sm.pool_dirty_writebacks == s0.pool_dirty_writebacks);
+            int rmd = nvfolio_cuda_pool_mark_dirty(ctx, 0);
+            int rrel = nvfolio_cuda_pool_release(ctx, 0);
+            CHECK_COND(rmd == -EINVAL,
+                       "2C FAIL: unacquired mark_dirty(0) returned %d during pool_flush!", rmd);
+            CHECK_COND(rrel == -EINVAL,
+                       "2C FAIL: unacquired release(0) returned %d during pool_flush!", rrel);
+            if (in_fl) mid_flush_checks++;
+            sched_yield();
+        }
+        CHECK_COND(pthread_join(thr, NULL) == 0, "2C flush pthread_join failed");
+        CHECK_COND(farg.rc == 0, "2C pool_flush failed rc=%d", farg.rc);
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d1) == 0, "2C flush delay 1 wait failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d2) == 0, "2C flush delay 2 wait failed");
+        nvfolio_cuda_release_batch(ctx, b_d1);
+        nvfolio_cuda_release_batch(ctx, b_d2);
+    }
+    CHECK_COND(mid_flush_checks >= 1,
+               "2C test failed to observe mid-pool_flush window (vacuous)");
+
+    CHECK_CUDA(cudaFree(d_errs));
+    CHECK_CUDA(cudaFree(d_scratch));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 14 (2C): internal_pin_count isolated from caller pin_count "
+           "(warm_wb_checks=%" PRIu64 ", flush_wb_checks=%" PRIu64 ", zero slot wedge)\n",
+           mid_wb_checks, mid_flush_checks);
+}
+
+/* ---------- Test 15 (Finding 2): pool_flush Preserves Dirty When Caller Holds Write Pin ---------- */
+
+static void test_15_f2_pool_flush_preserves_dirty_while_pinned(const char *test_dir) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/nvfolio_cuda_t15_flush_pin.bin", test_dir);
+    unlink(path);
+
+    const size_t page_size = 65536u;
+    const uint64_t num_pages = 8u;
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_paths[0] = path;
+    cfg.num_backing_files = 1;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = 2;
+    cfg.queue_depth = 32;
+    cfg.staging_slots = 8;
+    cfg.unlink_on_close = 0;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T15 create failed");
+
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    /* Acquire page 0 for_write, write version A (gen=150), flush WHILE still pinned,
+     * then write version B (gen=151), release, force eviction via pages 1..3, and reopen! */
+    void *p0 = NULL, *p1 = NULL, *p2 = NULL;
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 1, &p0) == 0 && p0 != NULL, "T15 acquire(0,w) failed");
+    launch_fill((uint64_t *)p0, 1, page_size, 0, 150ULL, (cudaStream_t)0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "T15 mid-pin pool_flush failed");
+
+    /* Write version B AFTER flush while still holding the original write pin. */
+    launch_fill((uint64_t *)p0, 1, page_size, 0, 151ULL, (cudaStream_t)0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "T15 release(0) failed");
+
+    /* Force eviction of page 0 from 2-slot pool by acquiring pages 1 and 2. */
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &p1) == 0, "T15 acquire(1) failed");
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 2, 0, &p2) == 0, "T15 acquire(2) failed");
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "T15 release(1) failed");
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 2) == 0, "T15 release(2) failed");
+    CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "T15 final flush failed");
+    nvfolio_cuda_destroy(ctx);
+
+    /* Reopen backing file and verify page 0 persisted version B (151), NOT stale version A (150). */
+    ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T15 reopen failed");
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0) == 0 && p0 != NULL, "T15 reopen acquire(0) failed");
+    CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+    launch_verify((const uint64_t *)p0, 1, page_size, 0, 151ULL, d_errs, (cudaStream_t)0);
+    unsigned long long h_errs = 0ULL;
+    CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+    CHECK_COND(h_errs == 0ULL, "T15 FAIL: post-flush write lost on eviction (mismatches=%llu)", h_errs);
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "T15 reopen release(0) failed");
+
+    CHECK_CUDA(cudaFree(d_errs));
+    nvfolio_cuda_destroy(ctx);
+    unlink(path);
+    printf("[PASS] Test 15 (Finding 2): pool_flush preserves dirty flag while caller holds write pin\n");
+}
+
+/* ---------- Test 16 (Finding 3): Clean Slot Reuse Ordered After Caller Reader Kernels ---------- */
+
+__global__ static void slow_verify_kernel(const uint64_t *buf, size_t n_words, uint64_t page_idx,
+                                          uint64_t gen, int spin_iters, unsigned long long *errs) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_words) return;
+    /* Burn deterministic cycles before reading so unsynchronized H2D slot reuse would overwrite buf. */
+    uint64_t acc = idx ^ gen;
+    for (int s = 0; s < spin_iters; s++) {
+        acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+    }
+    uint64_t got = buf[idx];
+    uint64_t exp = expected_word(page_idx, idx, gen);
+    if (got != exp || acc == 0xdeadbeefdeadbeefULL) {
+        if (got != exp) atomicAdd(errs, 1ULL);
+    }
+}
+
+static void test_16_f3_pool_release_orders_slot_reuse(const char *test_dir) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/nvfolio_cuda_t16_release_order.bin", test_dir);
+    unlink(path);
+
+    const size_t page_size = 65536u;
+    const size_t n_words = page_size / sizeof(uint64_t);
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_paths[0] = path;
+    cfg.num_backing_files = 1;
+    cfg.num_pages = 4;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = 1; /* Single slot forces immediate clean reuse on next acquire! */
+    cfg.queue_depth = 16;
+    cfg.staging_slots = 4;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T16 create failed");
+
+    uint64_t *d_seed = NULL;
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_seed, 2 * page_size));
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    launch_fill(d_seed, 2, page_size, 0, 160ULL, (cudaStream_t)0);
+    nvfolio_cuda_xfer_t sxf[2] = {
+        {0, d_seed},
+        {1, (uint8_t *)d_seed + page_size},
+    };
+    nvfolio_cuda_batch_t *bs = NULL;
+    CHECK_COND(nvfolio_cuda_submit_store(ctx, sxf, 2, &bs) == 0, "T16 seed store failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, bs) == 0, "T16 seed wait failed");
+    nvfolio_cuda_release_batch(ctx, bs);
+
+    cudaStream_t user_stream = NULL;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&user_stream, cudaStreamNonBlocking));
+
+    /* Test BOTH default stream (pool_release) and non-default stream (pool_release_on_stream). */
+    for (int mode = 0; mode < 2; mode++) {
+        cudaStream_t st = (mode == 0) ? (cudaStream_t)0 : user_stream;
+        for (int iter = 0; iter < 8; iter++) {
+            uint64_t pg_a = (uint64_t)(iter & 1);
+            uint64_t pg_b = pg_a ^ 1ULL;
+            void *pa = NULL, *pb = NULL;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, pg_a, 0, &pa) == 0 && pa != NULL,
+                       "T16 acquire(a) failed");
+            CHECK_CUDA(cudaMemsetAsync(d_errs, 0, sizeof(*d_errs), st));
+            int blocks = (int)((n_words + 255u) / 256u);
+            slow_verify_kernel<<<blocks, 256, 0, st>>>((const uint64_t *)pa, n_words, pg_a, 160ULL,
+                                                       20000, d_errs);
+            CHECK_CUDA(cudaGetLastError());
+
+            /* Release WITHOUT cudaDeviceSynchronize() and immediately refill sole slot with pg_b! */
+            if (mode == 0) {
+                CHECK_COND(nvfolio_cuda_pool_release(ctx, pg_a) == 0, "T16 pool_release failed");
+            } else {
+                CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, pg_a, user_stream) == 0,
+                           "T16 pool_release_on_stream failed");
+            }
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, pg_b, 0, &pb) == 0 && pb != NULL,
+                       "T16 acquire(b) reuse failed");
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            unsigned long long h_errs = 0ULL;
+            CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+            CHECK_COND(h_errs == 0ULL,
+                       "T16 FAIL (mode=%d iter=%d): clean slot reuse clobbered in-flight reader (%llu errs)",
+                       mode, iter, h_errs);
+            CHECK_COND(nvfolio_cuda_pool_release(ctx, pg_b) == 0, "T16 release(b) failed");
+        }
+    }
+
+    CHECK_CUDA(cudaStreamDestroy(user_stream));
+    CHECK_CUDA(cudaFree(d_errs));
+    CHECK_CUDA(cudaFree(d_seed));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 16 (Finding 3): pool_release & pool_release_on_stream order clean slot reuse after reader kernels\n");
+}
+
 int main(int argc, char **argv) {
     const char *test_dir = resolve_test_dir(argc, argv);
 
@@ -1357,6 +1994,11 @@ int main(int argc, char **argv) {
     test_9_f1_pool_warm_hot_window(test_dir);
     test_10_f4_create_oom_transactional(test_dir);
     test_11_f8_release_during_loading(test_dir);
+    test_12_2a_pool_warm_loading_eio(test_dir);
+    test_13_2b_pool_warm_waits_evicting(test_dir);
+    test_14_2c_internal_pin_isolation(test_dir);
+    test_15_f2_pool_flush_preserves_dirty_while_pinned(test_dir);
+    test_16_f3_pool_release_orders_slot_reuse(test_dir);
 
     CHECK_CUDA(cudaDeviceReset());
     printf("ALL nvfolio-cuda TESTS PASSED\n");

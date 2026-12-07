@@ -45,9 +45,12 @@ typedef struct {
     uint64_t page_idx;
     pool_slot_state_t state;
     uint32_t pin_count;
+    uint32_t internal_pin_count; /* Internal pin (warm/prefetch/flush); isolated from caller pin_count */
     int dirty;
     uint64_t dirty_gen;
     nvfolio_cuda_batch_t *inflight_batch;
+    cudaEvent_t release_event;
+    int has_release_event;
     int32_t lru_prev;
     int32_t lru_next;
     int32_t hash_next;
@@ -61,8 +64,12 @@ struct nvfolio_cuda_batch {
     int is_prefetch;
     int has_src_event;
     int has_done_event;
+    int has_fence_event;
     cudaEvent_t src_event;
     cudaEvent_t done_event;
+    cudaEvent_t fence_event;
+    cudaEvent_t *wait_events; /* Non-owning slot release_events valid while slot is LOADING/EVICTING */
+    size_t wait_event_count;
     int enqueued;
     int completed;
     int err;
@@ -98,7 +105,9 @@ struct nvfolio_cuda {
 
     cudaStream_t h2d_stream;
     cudaStream_t d2h_stream;
+    cudaStream_t release_fence_stream;
     cudaEvent_t last_h2d_event;
+    cudaEvent_t release_tmp_ev;
     int has_h2d_event;
 
 #ifdef NVFOLIO_CUDA_USE_CUFILE
@@ -123,6 +132,7 @@ struct nvfolio_cuda {
     /* Managed VRAM folio pool (optional, when vram_pool_pages > 0). */
     pthread_mutex_t pool_mu;
     pthread_cond_t pool_cond;
+    int shutting_down;
     uint64_t vram_pool_pages;
     uint8_t *vram_pool_base;
     size_t vram_pool_bytes;
@@ -431,7 +441,12 @@ static void batch_free(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t *b) {
         (void)cudaEventDestroy(b->src_event);
         b->has_src_event = 0;
     }
+    if (b->has_fence_event) {
+        (void)cudaEventDestroy(b->fence_event);
+        b->has_fence_event = 0;
+    }
     if (g_ok) dev_guard_exit(&g);
+    free(b->wait_events);
     free(b->xfers);
     free(b);
 }
@@ -544,6 +559,14 @@ static void process_load_batch_uring(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t *
     size_t next_idx = 0;
     uint32_t io_inflight = 0;
     int batch_err = 0;
+
+    for (size_t i = 0; i < b->wait_event_count && batch_err == 0; i++) {
+        cudaError_t ce = cudaStreamWaitEvent(ctx->h2d_stream, b->wait_events[i], 0);
+        if (ce != cudaSuccess) {
+            __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
+            batch_err = cuda_err_to_errno(ce);
+        }
+    }
 
     while ((next_idx < n && batch_err == 0) || io_inflight > 0) {
         int made_progress = 0;
@@ -731,6 +754,20 @@ static void process_store_batch_uring(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t 
     }
     if (batch_err == 0 && b->has_src_event) {
         cudaError_t ce = cudaStreamWaitEvent(ctx->d2h_stream, b->src_event, 0);
+        if (ce != cudaSuccess) {
+            __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
+            batch_err = cuda_err_to_errno(ce);
+        }
+    }
+    if (batch_err == 0 && b->has_fence_event) {
+        cudaError_t ce = cudaStreamWaitEvent(ctx->d2h_stream, b->fence_event, 0);
+        if (ce != cudaSuccess) {
+            __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
+            batch_err = cuda_err_to_errno(ce);
+        }
+    }
+    for (size_t i = 0; i < b->wait_event_count && batch_err == 0; i++) {
+        cudaError_t ce = cudaStreamWaitEvent(ctx->d2h_stream, b->wait_events[i], 0);
         if (ce != cudaSuccess) {
             __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
             batch_err = cuda_err_to_errno(ce);
@@ -960,6 +997,20 @@ static void process_batch_cufile(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t *b) {
                 batch_err = cuda_err_to_errno(ce);
             }
         }
+        if (batch_err == 0 && b->has_fence_event) {
+            cudaError_t ce = cudaEventSynchronize(b->fence_event);
+            if (ce != cudaSuccess) {
+                __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
+                batch_err = cuda_err_to_errno(ce);
+            }
+        }
+    }
+    for (size_t i = 0; i < b->wait_event_count && batch_err == 0; i++) {
+        cudaError_t ce = cudaEventSynchronize(b->wait_events[i]);
+        if (ce != cudaSuccess) {
+            __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
+            batch_err = cuda_err_to_errno(ce);
+        }
     }
 
     for (size_t i = 0; i < b->count && batch_err == 0; i++) {
@@ -1052,10 +1103,14 @@ static int submit_batch_internal(nvfolio_cuda_t *ctx,
                                  int use_src_stream,
                                  cudaStream_t src_stream,
                                  int caller_handle,
+                                 const cudaEvent_t *wait_events,
+                                 size_t wait_event_count,
+                                 int use_release_fence,
                                  nvfolio_cuda_batch_t **out_batch) {
     if (out_batch) *out_batch = NULL;
     if (!ctx || !xfers || count == 0) return -EINVAL;
     if (count > SIZE_MAX / sizeof(nvfolio_cuda_xfer_t)) return -EOVERFLOW;
+    if (wait_event_count > SIZE_MAX / sizeof(cudaEvent_t)) return -EOVERFLOW;
 
     for (size_t i = 0; i < count; i++) {
         if (xfers[i].page_idx >= ctx->num_pages || !xfers[i].dev_ptr) {
@@ -1076,6 +1131,16 @@ static int submit_batch_internal(nvfolio_cuda_t *ctx,
         return -ENOMEM;
     }
     memcpy(b->xfers, xfers, count * sizeof(*b->xfers));
+    if (wait_events && wait_event_count > 0) {
+        b->wait_events = malloc(wait_event_count * sizeof(*b->wait_events));
+        if (!b->wait_events) {
+            free(b->xfers);
+            free(b);
+            return -ENOMEM;
+        }
+        memcpy(b->wait_events, wait_events, wait_event_count * sizeof(*b->wait_events));
+        b->wait_event_count = wait_event_count;
+    }
 
     dev_guard_t g;
     int err = dev_guard_enter(ctx->device_id, &g);
@@ -1104,6 +1169,19 @@ static int submit_batch_internal(nvfolio_cuda_t *ctx,
         if (ce == cudaSuccess) {
             b->has_src_event = 1;
             ce = cudaEventRecord(b->src_event, src_stream);
+        }
+        if (ce != cudaSuccess) {
+            __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
+            dev_guard_exit(&g);
+            batch_free(ctx, b);
+            return cuda_err_to_errno(ce);
+        }
+    }
+    if (is_store && use_release_fence && ctx->release_fence_stream) {
+        cudaError_t ce = cudaEventCreateWithFlags(&b->fence_event, cudaEventDisableTiming);
+        if (ce == cudaSuccess) {
+            b->has_fence_event = 1;
+            ce = cudaEventRecord(b->fence_event, ctx->release_fence_stream);
         }
         if (ce != cudaSuccess) {
             __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
@@ -1147,14 +1225,16 @@ int nvfolio_cuda_submit_load(nvfolio_cuda_t *ctx,
                              size_t count,
                              int is_prefetch,
                              nvfolio_cuda_batch_t **out_batch) {
-    return submit_batch_internal(ctx, xfers, count, 0, is_prefetch, 0, (cudaStream_t)0, 1, out_batch);
+    return submit_batch_internal(ctx, xfers, count, 0, is_prefetch, 0, (cudaStream_t)0, 1,
+                                 NULL, 0, 0, out_batch);
 }
 
 int nvfolio_cuda_submit_store(nvfolio_cuda_t *ctx,
                               const nvfolio_cuda_xfer_t *xfers,
                               size_t count,
                               nvfolio_cuda_batch_t **out_batch) {
-    return submit_batch_internal(ctx, xfers, count, 1, 0, 1, (cudaStream_t)0, 1, out_batch);
+    return submit_batch_internal(ctx, xfers, count, 1, 0, 1, (cudaStream_t)0, 1,
+                                 NULL, 0, 0, out_batch);
 }
 
 int nvfolio_cuda_submit_store_on_stream(nvfolio_cuda_t *ctx,
@@ -1162,7 +1242,8 @@ int nvfolio_cuda_submit_store_on_stream(nvfolio_cuda_t *ctx,
                                         size_t count,
                                         cudaStream_t src_stream,
                                         nvfolio_cuda_batch_t **out_batch) {
-    return submit_batch_internal(ctx, xfers, count, 1, 0, 1, src_stream, 1, out_batch);
+    return submit_batch_internal(ctx, xfers, count, 1, 0, 1, src_stream, 1,
+                                 NULL, 0, 0, out_batch);
 }
 
 int nvfolio_cuda_poll_batch(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t *batch) {
@@ -1390,6 +1471,7 @@ static void pool_push_free_locked(nvfolio_cuda_t *ctx, int32_t s) {
     pool_slot_t *sl = &ctx->pool_slots[s];
     sl->state = POOL_SLOT_FREE;
     sl->pin_count = 0;
+    sl->internal_pin_count = 0;
     sl->dirty = 0;
     sl->dirty_gen = 0;
     sl->inflight_batch = NULL;
@@ -1419,8 +1501,8 @@ static void pool_reap_loading_locked(nvfolio_cuda_t *ctx) {
             sl->inflight_batch = NULL;
             sl->state = POOL_SLOT_RESIDENT;
             batch_unref(ctx, done_b);
-        } else if (sl->pin_count == 0) {
-            /* Failed prefetch with no waiters: drop failed slot cleanly. */
+        } else if (sl->pin_count == 0 && sl->internal_pin_count == 0) {
+            /* Failed prefetch with no waiters or internal pins: drop failed slot cleanly. */
             sl->inflight_batch = NULL;
             pool_hash_remove_locked(ctx, sl->page_idx, s);
             pool_lru_remove_locked(ctx, s);
@@ -1433,7 +1515,9 @@ static void pool_reap_loading_locked(nvfolio_cuda_t *ctx) {
 static int32_t pool_find_evictable_locked(const nvfolio_cuda_t *ctx, int clean_only) {
     for (int32_t s = ctx->lru_tail; s >= 0; s = ctx->pool_slots[s].lru_prev) {
         const pool_slot_t *sl = &ctx->pool_slots[s];
-        if (sl->state != POOL_SLOT_RESIDENT || sl->pin_count > 0) continue;
+        if (sl->state != POOL_SLOT_RESIDENT || sl->pin_count > 0 || sl->internal_pin_count > 0) {
+            continue;
+        }
         if (clean_only && sl->dirty) continue;
         return s;
     }
@@ -1443,7 +1527,8 @@ static int32_t pool_find_evictable_locked(const nvfolio_cuda_t *ctx, int clean_o
 static int32_t pool_find_unpinned_loading_locked(const nvfolio_cuda_t *ctx) {
     for (int32_t s = ctx->lru_tail; s >= 0; s = ctx->pool_slots[s].lru_prev) {
         const pool_slot_t *sl = &ctx->pool_slots[s];
-        if (sl->state == POOL_SLOT_LOADING && sl->pin_count == 0 && sl->inflight_batch) {
+        if (sl->state == POOL_SLOT_LOADING && sl->pin_count == 0 &&
+            sl->internal_pin_count == 0 && sl->inflight_batch) {
             return s;
         }
     }
@@ -1455,6 +1540,31 @@ static int pool_has_evicting_locked(const nvfolio_cuda_t *ctx) {
         if (ctx->pool_slots[i].state == POOL_SLOT_EVICTING) return 1;
     }
     return 0;
+}
+
+static int pool_has_transient_internal_pin_locked(const nvfolio_cuda_t *ctx) {
+    for (uint64_t i = 0; i < ctx->vram_pool_pages; i++) {
+        const pool_slot_t *sl = &ctx->pool_slots[i];
+        if (sl->pin_count == 0 && sl->internal_pin_count > 0) return 1;
+    }
+    return 0;
+}
+
+static void record_joined_batch_locked(nvfolio_cuda_t *ctx,
+                                       nvfolio_cuda_batch_t *lb,
+                                       nvfolio_cuda_batch_t **out_joined_batches,
+                                       size_t *io_n_joined,
+                                       size_t cap) {
+    if (!lb || !out_joined_batches || !io_n_joined) return;
+    size_t n = *io_n_joined;
+    for (size_t i = 0; i < n; i++) {
+        if (out_joined_batches[i] == lb) return;
+    }
+    if (n < cap) {
+        batch_retain(ctx, lb);
+        out_joined_batches[n] = lb;
+        *io_n_joined = n + 1u;
+    }
 }
 
 static int sync_backing_files(nvfolio_cuda_t *ctx) {
@@ -1520,16 +1630,24 @@ static int dedup_target_window(const uint64_t *pages, size_t count, size_t cap,
 }
 
 /*
- * Prefetch cold pages within a deduplicated top-K target hot window
- * (n_target <= vram_pool_pages). Resident and in-flight pages inside the
- * window are counted against capacity and temporarily pinned during eviction
- * so only pages outside the target window can be evicted.
+ * Prefetch cold pages in a deduplicated top-K window (n_target <= vram_pool_pages),
+ * protecting window slots via internal_pin_count. When wait_evicting != 0, waits
+ * for evicting targets and fills optional out_joined_batches (caller unrefs),
+ * out_unplaced, and out_evicting_race; non-zero return leaves all outputs empty.
  */
 static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
                                          const uint64_t *target_pages,
                                          size_t n_target,
-                                         nvfolio_cuda_batch_t **out_batch) {
+                                         int wait_evicting,
+                                         nvfolio_cuda_batch_t **out_batch,
+                                         nvfolio_cuda_batch_t **out_joined_batches,
+                                         size_t *out_n_joined,
+                                         size_t *out_unplaced,
+                                         int *out_evicting_race) {
     if (out_batch) *out_batch = NULL;
+    if (out_n_joined) *out_n_joined = 0;
+    if (out_unplaced) *out_unplaced = 0;
+    if (out_evicting_race) *out_evicting_race = 0;
     if (n_target == 0) return 0;
 
     nvfolio_cuda_xfer_t *load_xfers = malloc(n_target * sizeof(*load_xfers));
@@ -1550,8 +1668,26 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
     }
 
     int rc = 0;
+    size_t n_joined = 0;
     pthread_mutex_lock(&ctx->pool_mu);
+
+retry_phase1:
     pool_reap_loading_locked(ctx);
+
+    if (wait_evicting) {
+        for (size_t i = 0; i < n_target; i++) {
+            int32_t existing = pool_hash_find_locked(ctx, target_pages[i]);
+            if (existing >= 0 && ctx->pool_slots[existing].state == POOL_SLOT_EVICTING) {
+                if (ctx->shutting_down) {
+                    rc = -ECANCELED;
+                    pthread_mutex_unlock(&ctx->pool_mu);
+                    goto out_free;
+                }
+                pthread_cond_wait(&ctx->pool_cond, &ctx->pool_mu);
+                goto retry_phase1;
+            }
+        }
+    }
 
     /* Phase 1: Classify the bounded target hot window into kept/in-flight vs cold. */
     size_t n_cand = 0;
@@ -1569,6 +1705,68 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
         cand_pages[n_cand++] = pg;
     }
 
+    /* Before taking internal pins, wait out transient evictions / internal pins /
+     * unpinned non-window loads if free+evictable capacity is below n_cand. */
+    if (wait_evicting && n_cand > 0) {
+        size_t total_evictable = 0;
+        for (uint64_t i = 0; i < ctx->vram_pool_pages; i++) {
+            const pool_slot_t *sl = &ctx->pool_slots[i];
+            if (sl->state == POOL_SLOT_RESIDENT && sl->pin_count == 0 &&
+                sl->internal_pin_count == 0) {
+                total_evictable++;
+            }
+        }
+        size_t prot_evictable = 0;
+        for (size_t i = 0; i < n_protected; i++) {
+            const pool_slot_t *sl = &ctx->pool_slots[protected_slots[i]];
+            if (sl->state == POOL_SLOT_RESIDENT && sl->pin_count == 0 &&
+                sl->internal_pin_count == 0) {
+                prot_evictable++;
+            }
+        }
+        size_t avail_slots = (size_t)ctx->free_top + (total_evictable - prot_evictable);
+        if (avail_slots < n_cand) {
+            if (pool_has_evicting_locked(ctx) || pool_has_transient_internal_pin_locked(ctx)) {
+                if (ctx->shutting_down) {
+                    rc = -ECANCELED;
+                    pthread_mutex_unlock(&ctx->pool_mu);
+                    goto out_free;
+                }
+                pthread_cond_wait(&ctx->pool_cond, &ctx->pool_mu);
+                goto retry_phase1;
+            }
+            for (size_t i = 0; i < n_protected; i++) {
+                ctx->pool_slots[protected_slots[i]].internal_pin_count++;
+            }
+            int32_t loading_s = pool_find_unpinned_loading_locked(ctx);
+            nvfolio_cuda_batch_t *lb =
+                (loading_s >= 0) ? ctx->pool_slots[loading_s].inflight_batch : NULL;
+            if (lb) batch_retain(ctx, lb);
+            for (size_t i = 0; i < n_protected; i++) {
+                ctx->pool_slots[protected_slots[i]].internal_pin_count--;
+            }
+            if (lb) {
+                pthread_mutex_unlock(&ctx->pool_mu);
+                (void)nvfolio_cuda_wait_batch(ctx, lb);
+                batch_unref(ctx, lb);
+                pthread_mutex_lock(&ctx->pool_mu);
+                goto retry_phase1;
+            }
+        }
+    }
+
+    /* Capture retained refs to every pre-existing POOL_SLOT_LOADING target batch
+     * before any early exit or unlocked Phase-2 writeback so callers never miss -EIO. */
+    if (out_joined_batches && out_n_joined) {
+        for (size_t i = 0; i < n_protected; i++) {
+            pool_slot_t *sl = &ctx->pool_slots[protected_slots[i]];
+            if (sl->state == POOL_SLOT_LOADING && sl->inflight_batch) {
+                record_joined_batch_locked(ctx, sl->inflight_batch,
+                                           out_joined_batches, &n_joined, n_target);
+            }
+        }
+    }
+
     if (n_cand == 0) {
         /* Refresh LRU in reverse hot-to-cold order so target_pages[0] sits at MRU head. */
         for (size_t i = n_protected; i > 0; i--) {
@@ -1577,14 +1775,15 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
                 pool_lru_touch_locked(ctx, s);
             }
         }
+        if (out_n_joined) *out_n_joined = n_joined;
         pthread_mutex_unlock(&ctx->pool_mu);
         goto out_free;
     }
 
-    /* Temporarily pin resident/loading slots in the target hot window so Phase 2
-     * eviction (including across unlocked dirty writeback) never evicts them. */
+    /* Temporarily protect resident/loading slots in the target hot window using
+     * internal_pin_count (never aliasing caller pin_count) across Phase-2 eviction. */
     for (size_t i = 0; i < n_protected; i++) {
-        ctx->pool_slots[protected_slots[i]].pin_count++;
+        ctx->pool_slots[protected_slots[i]].internal_pin_count++;
     }
 
     /* Phase 2: Acquire free / clean-evictable slots, or batch-evict dirty victims
@@ -1622,9 +1821,22 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
 
     if (n_dirty_victims > 0) {
         pthread_mutex_unlock(&ctx->pool_mu);
+        cudaEvent_t *evict_wait = malloc(n_dirty_victims * sizeof(*evict_wait));
+        size_t n_evict_wait = 0;
+        if (evict_wait) {
+            pthread_mutex_lock(&ctx->pool_mu);
+            for (size_t i = 0; i < n_dirty_victims; i++) {
+                pool_slot_t *vsl = &ctx->pool_slots[evict_slots[i]];
+                if (vsl->has_release_event) evict_wait[n_evict_wait++] = vsl->release_event;
+            }
+            pthread_mutex_unlock(&ctx->pool_mu);
+        }
         nvfolio_cuda_batch_t *wb = NULL;
-        int wb_rc = submit_batch_internal(ctx, evict_xfers, n_dirty_victims, 1, 0, 1,
-                                          (cudaStream_t)0, 0, &wb);
+        int wb_rc = evict_wait
+            ? submit_batch_internal(ctx, evict_xfers, n_dirty_victims, 1, 0, 1, (cudaStream_t)0, 0,
+                                    evict_wait, n_evict_wait, 0, &wb)
+            : -ENOMEM;
+        free(evict_wait);
         if (wb_rc == 0) {
             wb_rc = nvfolio_cuda_wait_batch(ctx, wb);
             batch_unref(ctx, wb);
@@ -1639,7 +1851,7 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
                 pool_push_free_locked(ctx, load_slots[i]);
             }
             for (size_t i = 0; i < n_protected; i++) {
-                ctx->pool_slots[protected_slots[i]].pin_count--;
+                ctx->pool_slots[protected_slots[i]].internal_pin_count--;
             }
             if (n_protected > 0) pool_reap_loading_locked(ctx);
             pthread_cond_broadcast(&ctx->pool_cond);
@@ -1654,6 +1866,7 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
             pool_lru_remove_locked(ctx, s);
             ctx->pool_slots[s].state = POOL_SLOT_FREE;
             ctx->pool_slots[s].dirty = 0;
+            ctx->pool_slots[s].has_release_event = 0;
             load_slots[n_ready_slots++] = s;
         }
         __atomic_fetch_add(&ctx->stat_pool_evictions, n_dirty_victims, __ATOMIC_RELAXED);
@@ -1665,15 +1878,32 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
     /* Phase 3: Re-check candidates (another thread may have loaded while we unlocked). */
     size_t n_load = 0;
     size_t slot_cursor = 0;
-    for (size_t i = 0; i < n_cand && slot_cursor < n_ready_slots; i++) {
+    size_t n_unplaced = 0;
+    int evicting_race = 0;
+    for (size_t i = 0; i < n_cand; i++) {
         uint64_t pg = cand_pages[i];
-        if (pool_hash_find_locked(ctx, pg) >= 0) continue;
+        int32_t ex = pool_hash_find_locked(ctx, pg);
+        if (ex >= 0) {
+            pool_slot_t *esl = &ctx->pool_slots[ex];
+            if (esl->state == POOL_SLOT_LOADING && esl->inflight_batch) {
+                record_joined_batch_locked(ctx, esl->inflight_batch,
+                                           out_joined_batches, &n_joined, n_target);
+            } else if (esl->state == POOL_SLOT_EVICTING) {
+                evicting_race = 1;
+            }
+            continue;
+        }
+        if (slot_cursor >= n_ready_slots) {
+            n_unplaced++;
+            continue;
+        }
 
         int32_t s = load_slots[slot_cursor++];
         pool_slot_t *sl = &ctx->pool_slots[s];
         pool_hash_insert_locked(ctx, pg, s);
         sl->state = POOL_SLOT_LOADING;
         sl->pin_count = 0;
+        sl->internal_pin_count = 0;
         sl->dirty = 0;
         sl->dirty_gen = 0;
         sl->inflight_batch = NULL;
@@ -1691,7 +1921,19 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
 
     nvfolio_cuda_batch_t *batch = NULL;
     if (n_load > 0) {
-        rc = submit_batch_internal(ctx, load_xfers, n_load, 0, 1, 0, (cudaStream_t)0, 0, &batch);
+        cudaEvent_t *load_wait = malloc(n_load * sizeof(*load_wait));
+        size_t n_load_wait = 0;
+        if (!load_wait) {
+            rc = -ENOMEM;
+        } else {
+            for (size_t i = 0; i < n_load; i++) {
+                pool_slot_t *lsl = &ctx->pool_slots[load_slots[i]];
+                if (lsl->has_release_event) load_wait[n_load_wait++] = lsl->release_event;
+            }
+            rc = submit_batch_internal(ctx, load_xfers, n_load, 0, 1, 0, (cudaStream_t)0, 0,
+                                       load_wait, n_load_wait, 0, &batch);
+            free(load_wait);
+        }
         if (rc != 0) {
             for (size_t i = 0; i < n_load; i++) {
                 int32_t s = load_slots[i];
@@ -1703,6 +1945,7 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
             for (size_t i = 0; i < n_load; i++) {
                 batch_retain(ctx, batch);
                 ctx->pool_slots[load_slots[i]].inflight_batch = batch;
+                ctx->pool_slots[load_slots[i]].has_release_event = 0;
             }
             if (out_batch) {
                 /* Transfer our local ref to caller as caller-owned handle. */
@@ -1717,25 +1960,36 @@ static int pool_prefetch_window_internal(nvfolio_cuda_t *ctx,
     }
 
     for (size_t i = 0; i < n_protected; i++) {
-        ctx->pool_slots[protected_slots[i]].pin_count--;
+        ctx->pool_slots[protected_slots[i]].internal_pin_count--;
     }
-    if (n_protected > 0) {
+    if (n_protected > 0 || slot_cursor < n_ready_slots || (rc != 0 && n_load > 0)) {
         pool_reap_loading_locked(ctx);
         pthread_cond_broadcast(&ctx->pool_cond);
     }
 
-    /* Preserve hot-to-cold LRU priority across kept and newly loaded window pages. */
-    for (size_t i = n_target; i > 0; i--) {
-        int32_t s = pool_hash_find_locked(ctx, target_pages[i - 1]);
-        if (s >= 0 && (ctx->pool_slots[s].state == POOL_SLOT_RESIDENT ||
-                       ctx->pool_slots[s].state == POOL_SLOT_LOADING)) {
-            pool_lru_touch_locked(ctx, s);
+    if (rc == 0) {
+        /* Preserve hot-to-cold LRU priority across kept and newly loaded window pages. */
+        for (size_t i = n_target; i > 0; i--) {
+            int32_t s = pool_hash_find_locked(ctx, target_pages[i - 1]);
+            if (s >= 0 && (ctx->pool_slots[s].state == POOL_SLOT_RESIDENT ||
+                           ctx->pool_slots[s].state == POOL_SLOT_LOADING)) {
+                pool_lru_touch_locked(ctx, s);
+            }
         }
+        if (out_n_joined) *out_n_joined = n_joined;
+        if (out_unplaced) *out_unplaced = n_unplaced;
+        if (out_evicting_race) *out_evicting_race = evicting_race;
     }
 
     pthread_mutex_unlock(&ctx->pool_mu);
 
 out_free:
+    if (rc != 0 && out_joined_batches) {
+        for (size_t i = 0; i < n_joined; i++) {
+            batch_unref(ctx, out_joined_batches[i]);
+            out_joined_batches[i] = NULL;
+        }
+    }
     free(load_xfers);
     free(load_slots);
     free(evict_xfers);
@@ -1765,7 +2019,8 @@ int nvfolio_cuda_pool_prefetch_async(nvfolio_cuda_t *ctx,
     size_t n_target = 0;
     int rc = dedup_target_window(pages, count, max_take, target_pages, &n_target);
     if (rc == 0) {
-        rc = pool_prefetch_window_internal(ctx, target_pages, n_target, out_batch);
+        rc = pool_prefetch_window_internal(ctx, target_pages, n_target, 0,
+                                           out_batch, NULL, NULL, NULL, NULL);
     }
     free(target_pages);
     return rc;
@@ -1825,8 +2080,8 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
                     return 0;
                 }
                 sl->pin_count--;
-                if (sl->pin_count == 0 && sl->state == POOL_SLOT_LOADING &&
-                    sl->inflight_batch == b) {
+                if (sl->pin_count == 0 && sl->internal_pin_count == 0 &&
+                    sl->state == POOL_SLOT_LOADING && sl->inflight_batch == b) {
                     sl->inflight_batch = NULL;
                     pool_hash_remove_locked(ctx, sl->page_idx, s);
                     pool_lru_remove_locked(ctx, s);
@@ -1839,6 +2094,10 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
                 return rc;
             }
             /* POOL_SLOT_EVICTING: wait for eviction writeback to complete, then retry. */
+            if (ctx->shutting_down) {
+                pthread_mutex_unlock(&ctx->pool_mu);
+                return -ECANCELED;
+            }
             pthread_cond_wait(&ctx->pool_cond, &ctx->pool_mu);
             continue;
         }
@@ -1862,12 +2121,16 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
                         .page_idx = evict_pg,
                         .dev_ptr = pool_slot_dev_ptr(ctx, victim),
                     };
+                    cudaEvent_t evict_ev = vsl->release_event;
+                    int has_evict_ev = vsl->has_release_event;
                     vsl->state = POOL_SLOT_EVICTING;
                     pthread_mutex_unlock(&ctx->pool_mu);
 
                     nvfolio_cuda_batch_t *wb = NULL;
                     int wb_rc = submit_batch_internal(ctx, &wb_xfer, 1, 1, 0, 1,
-                                                      (cudaStream_t)0, 0, &wb);
+                                                      (cudaStream_t)0, 0,
+                                                      has_evict_ev ? &evict_ev : NULL,
+                                                      has_evict_ev ? 1u : 0u, 0, &wb);
                     if (wb_rc == 0) {
                         wb_rc = nvfolio_cuda_wait_batch(ctx, wb);
                         batch_unref(ctx, wb);
@@ -1883,6 +2146,7 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
                     pool_hash_remove_locked(ctx, evict_pg, victim);
                     pool_lru_remove_locked(ctx, victim);
                     vsl->dirty = 0;
+                    vsl->has_release_event = 0;
                     __atomic_fetch_add(&ctx->stat_pool_evictions, 1, __ATOMIC_RELAXED);
                     __atomic_fetch_add(&ctx->stat_pool_dirty_writebacks, 1, __ATOMIC_RELAXED);
                     pthread_cond_broadcast(&ctx->pool_cond);
@@ -1895,7 +2159,11 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
                     slot = victim;
                 }
             } else {
-                if (pool_has_evicting_locked(ctx)) {
+                if (pool_has_evicting_locked(ctx) || pool_has_transient_internal_pin_locked(ctx)) {
+                    if (ctx->shutting_down) {
+                        pthread_mutex_unlock(&ctx->pool_mu);
+                        return -ECANCELED;
+                    }
                     pthread_cond_wait(&ctx->pool_cond, &ctx->pool_mu);
                     continue;
                 }
@@ -1921,6 +2189,7 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
         pool_hash_insert_locked(ctx, page_idx, slot);
         sl->state = POOL_SLOT_LOADING;
         sl->pin_count = 1;
+        sl->internal_pin_count = 0;
         sl->dirty = for_write ? 1 : 0;
         sl->dirty_gen = for_write ? 1u : 0u;
         sl->inflight_batch = NULL;
@@ -1932,7 +2201,9 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
             .dev_ptr = pool_slot_dev_ptr(ctx, slot),
         };
         nvfolio_cuda_batch_t *b = NULL;
-        int rc = submit_batch_internal(ctx, &ld_xfer, 1, 0, 0, 0, (cudaStream_t)0, 0, &b);
+        int rc = submit_batch_internal(ctx, &ld_xfer, 1, 0, 0, 0, (cudaStream_t)0, 0,
+                                       sl->has_release_event ? &sl->release_event : NULL,
+                                       sl->has_release_event ? 1u : 0u, 0, &b);
         if (rc != 0) {
             pool_hash_remove_locked(ctx, page_idx, slot);
             pool_lru_remove_locked(ctx, slot);
@@ -1941,6 +2212,7 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
             pthread_mutex_unlock(&ctx->pool_mu);
             return rc;
         }
+        sl->has_release_event = 0;
         batch_retain(ctx, b);
         sl->inflight_batch = b;
         pthread_mutex_unlock(&ctx->pool_mu);
@@ -1961,7 +2233,8 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
         }
 
         sl->pin_count--;
-        if (sl->pin_count == 0 && sl->state == POOL_SLOT_LOADING && sl->inflight_batch == b) {
+        if (sl->pin_count == 0 && sl->internal_pin_count == 0 &&
+            sl->state == POOL_SLOT_LOADING && sl->inflight_batch == b) {
             sl->inflight_batch = NULL;
             pool_hash_remove_locked(ctx, page_idx, slot);
             pool_lru_remove_locked(ctx, slot);
@@ -1996,26 +2269,55 @@ int nvfolio_cuda_pool_mark_dirty(nvfolio_cuda_t *ctx, uint64_t page_idx) {
     return 0;
 }
 
-int nvfolio_cuda_pool_release(nvfolio_cuda_t *ctx, uint64_t page_idx) {
+int nvfolio_cuda_pool_release_on_stream(nvfolio_cuda_t *ctx,
+                                        uint64_t page_idx,
+                                        cudaStream_t caller_stream) {
     if (!ctx || ctx->vram_pool_pages == 0 || page_idx >= ctx->num_pages) return -EINVAL;
+
+    dev_guard_t g;
+    int g_ok = (dev_guard_enter(ctx->device_id, &g) == 0);
 
     pthread_mutex_lock(&ctx->pool_mu);
     pool_reap_loading_locked(ctx);
     int32_t s = pool_hash_find_locked(ctx, page_idx);
     if (s < 0) {
         pthread_mutex_unlock(&ctx->pool_mu);
+        if (g_ok) dev_guard_exit(&g);
         return -ENOENT;
     }
     pool_slot_t *sl = &ctx->pool_slots[s];
     if (sl->state != POOL_SLOT_RESIDENT || sl->pin_count == 0) {
         pthread_mutex_unlock(&ctx->pool_mu);
+        if (g_ok) dev_guard_exit(&g);
         return -EINVAL;
+    }
+    if (g_ok && ctx->release_fence_stream && ctx->release_tmp_ev && sl->release_event) {
+        cudaError_t ce = cudaEventRecord(ctx->release_tmp_ev, caller_stream);
+        if (ce == cudaSuccess) {
+            ce = cudaStreamWaitEvent(ctx->release_fence_stream, ctx->release_tmp_ev, 0);
+        }
+        if (ce == cudaSuccess) {
+            ce = cudaEventRecord(sl->release_event, ctx->release_fence_stream);
+        }
+        if (ce == cudaSuccess) {
+            sl->has_release_event = 1;
+        } else {
+            __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
+            (void)cudaStreamSynchronize(caller_stream);
+        }
+    } else if (g_ok) {
+        (void)cudaStreamSynchronize(caller_stream);
     }
     sl->pin_count--;
     pool_lru_touch_locked(ctx, s);
     pthread_cond_broadcast(&ctx->pool_cond);
     pthread_mutex_unlock(&ctx->pool_mu);
+    if (g_ok) dev_guard_exit(&g);
     return 0;
+}
+
+int nvfolio_cuda_pool_release(nvfolio_cuda_t *ctx, uint64_t page_idx) {
+    return nvfolio_cuda_pool_release_on_stream(ctx, page_idx, (cudaStream_t)0);
 }
 
 int nvfolio_cuda_pool_warm(nvfolio_cuda_t *ctx, const uint64_t *pages, size_t count) {
@@ -2027,59 +2329,74 @@ int nvfolio_cuda_pool_warm(nvfolio_cuda_t *ctx, const uint64_t *pages, size_t co
     size_t max_take = count;
     if ((uint64_t)max_take > ctx->vram_pool_pages) max_take = (size_t)ctx->vram_pool_pages;
     uint64_t *target_pages = malloc(max_take * sizeof(*target_pages));
-    if (!target_pages) return -ENOMEM;
+    nvfolio_cuda_batch_t **joined_batches = malloc(max_take * sizeof(*joined_batches));
+    if (!target_pages || !joined_batches) {
+        free(joined_batches);
+        free(target_pages);
+        return -ENOMEM;
+    }
 
     size_t n_target = 0;
     int rc = dedup_target_window(pages, count, max_take, target_pages, &n_target);
     if (rc != 0) {
+        free(joined_batches);
         free(target_pages);
         return rc;
     }
 
-    nvfolio_cuda_batch_t *batch = NULL;
-    rc = pool_prefetch_window_internal(ctx, target_pages, n_target, &batch);
-    if (rc != 0) {
-        free(target_pages);
-        return rc;
-    }
-    if (batch) {
-        rc = nvfolio_cuda_wait_batch(ctx, batch);
-        nvfolio_cuda_release_batch(ctx, batch);
-    }
+    int first_err = 0;
+    for (;;) {
+        nvfolio_cuda_batch_t *batch = NULL;
+        size_t n_joined = 0;
+        size_t n_unplaced = 0;
+        int evicting_race = 0;
 
-    pthread_mutex_lock(&ctx->pool_mu);
-    pool_reap_loading_locked(ctx);
+        rc = pool_prefetch_window_internal(ctx, target_pages, n_target, 1,
+                                           &batch, joined_batches, &n_joined,
+                                           &n_unplaced, &evicting_race);
+        if (rc != 0) {
+            if (first_err == 0) first_err = rc;
+            break;
+        }
 
-    if (rc == 0) {
-        /* Join any pre-existing in-flight loads inside the target hot window. */
-        for (size_t i = 0; i < n_target; i++) {
-            int32_t s = pool_hash_find_locked(ctx, target_pages[i]);
-            if (s < 0) continue;
-            pool_slot_t *sl = &ctx->pool_slots[s];
-            if (sl->state == POOL_SLOT_LOADING && sl->inflight_batch) {
-                nvfolio_cuda_batch_t *lb = sl->inflight_batch;
-                batch_retain(ctx, lb);
-                pthread_mutex_unlock(&ctx->pool_mu);
+        if (batch) {
+            int brc = nvfolio_cuda_wait_batch(ctx, batch);
+            nvfolio_cuda_release_batch(ctx, batch);
+            if (brc != 0 && first_err == 0) first_err = brc;
+        }
 
-                int wrc = nvfolio_cuda_wait_batch(ctx, lb);
-                batch_unref(ctx, lb);
+        /* Wait on every pre-existing POOL_SLOT_LOADING target batch captured before
+         * reaping so I/O failures on joined targets are never swallowed. */
+        for (size_t i = 0; i < n_joined; i++) {
+            int jrc = nvfolio_cuda_wait_batch(ctx, joined_batches[i]);
+            batch_unref(ctx, joined_batches[i]);
+            if (jrc != 0 && first_err == 0) first_err = jrc;
+        }
 
-                pthread_mutex_lock(&ctx->pool_mu);
-                pool_reap_loading_locked(ctx);
-                if (wrc != 0 && rc == 0) rc = wrc;
+        pthread_mutex_lock(&ctx->pool_mu);
+        pool_reap_loading_locked(ctx);
+        if (first_err == 0) {
+            for (size_t i = n_target; i > 0; i--) {
+                int32_t s = pool_hash_find_locked(ctx, target_pages[i - 1]);
+                if (s >= 0 && ctx->pool_slots[s].state == POOL_SLOT_RESIDENT) {
+                    pool_lru_touch_locked(ctx, s);
+                }
             }
         }
-        for (size_t i = n_target; i > 0; i--) {
-            int32_t s = pool_hash_find_locked(ctx, target_pages[i - 1]);
-            if (s >= 0 && ctx->pool_slots[s].state == POOL_SLOT_RESIDENT) {
-                pool_lru_touch_locked(ctx, s);
-            }
+        pthread_mutex_unlock(&ctx->pool_mu);
+
+        if (first_err == 0 && evicting_race) {
+            continue;
         }
+        if (first_err == 0 && n_unplaced > 0) {
+            first_err = -ENOSPC;
+        }
+        break;
     }
 
-    pthread_mutex_unlock(&ctx->pool_mu);
+    free(joined_batches);
     free(target_pages);
-    return rc;
+    return first_err;
 }
 
 int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
@@ -2089,15 +2406,25 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
     nvfolio_cuda_xfer_t *xfers = malloc(cap * sizeof(*xfers));
     int32_t *slot_ids = malloc(cap * sizeof(*slot_ids));
     uint64_t *snap_gens = malloc(cap * sizeof(*snap_gens));
-    if (!xfers || !slot_ids || !snap_gens) {
+    uint8_t *snap_pinned = malloc(cap * sizeof(*snap_pinned));
+    if (!xfers || !slot_ids || !snap_gens || !snap_pinned) {
         free(xfers);
         free(slot_ids);
         free(snap_gens);
+        free(snap_pinned);
         return -ENOMEM;
     }
 
     pthread_mutex_lock(&ctx->pool_mu);
     while (pool_has_evicting_locked(ctx)) {
+        if (ctx->shutting_down) {
+            pthread_mutex_unlock(&ctx->pool_mu);
+            free(xfers);
+            free(slot_ids);
+            free(snap_gens);
+            free(snap_pinned);
+            return -ECANCELED;
+        }
         pthread_cond_wait(&ctx->pool_cond, &ctx->pool_mu);
     }
     pool_reap_loading_locked(ctx);
@@ -2107,11 +2434,12 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
         int32_t s = (int32_t)i;
         pool_slot_t *sl = &ctx->pool_slots[s];
         if (sl->state == POOL_SLOT_RESIDENT && sl->dirty) {
-            sl->pin_count++;
+            sl->internal_pin_count++;
             xfers[n_dirty].page_idx = sl->page_idx;
             xfers[n_dirty].dev_ptr = pool_slot_dev_ptr(ctx, s);
             slot_ids[n_dirty] = s;
             snap_gens[n_dirty] = sl->dirty_gen;
+            snap_pinned[n_dirty] = (sl->pin_count > 0u) ? 1u : 0u;
             n_dirty++;
         }
     }
@@ -2120,7 +2448,8 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
     int rc = 0;
     if (n_dirty > 0) {
         nvfolio_cuda_batch_t *wb = NULL;
-        rc = submit_batch_internal(ctx, xfers, n_dirty, 1, 0, 1, (cudaStream_t)0, 0, &wb);
+        rc = submit_batch_internal(ctx, xfers, n_dirty, 1, 0, 1, (cudaStream_t)0, 0,
+                                   NULL, 0, 1, &wb);
         if (rc == 0) {
             rc = nvfolio_cuda_wait_batch(ctx, wb);
             batch_unref(ctx, wb);
@@ -2133,8 +2462,11 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
     pthread_mutex_lock(&ctx->pool_mu);
     for (size_t i = 0; i < n_dirty; i++) {
         pool_slot_t *sl = &ctx->pool_slots[slot_ids[i]];
-        if (sl->pin_count > 0) sl->pin_count--;
-        if (rc == 0 && sl->dirty_gen == snap_gens[i]) {
+        sl->internal_pin_count--;
+        /* Clear dirty ONLY if no caller held a pin at snapshot time or completion time
+         * and no new dirty_gen was issued while writeback was in flight. */
+        if (rc == 0 && sl->dirty_gen == snap_gens[i] &&
+            !snap_pinned[i] && sl->pin_count == 0u) {
             sl->dirty = 0;
         }
     }
@@ -2147,6 +2479,7 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
     free(xfers);
     free(slot_ids);
     free(snap_gens);
+    free(snap_pinned);
     return rc;
 }
 
@@ -2289,7 +2622,13 @@ int nvfolio_cuda_create(const nvfolio_cuda_config_t *cfg, nvfolio_cuda_t **out) 
         ce = cudaStreamCreateWithFlags(&ctx->d2h_stream, cudaStreamNonBlocking);
     }
     if (ce == cudaSuccess) {
+        ce = cudaStreamCreateWithFlags(&ctx->release_fence_stream, cudaStreamNonBlocking);
+    }
+    if (ce == cudaSuccess) {
         ce = cudaEventCreateWithFlags(&ctx->last_h2d_event, cudaEventDisableTiming);
+    }
+    if (ce == cudaSuccess) {
+        ce = cudaEventCreateWithFlags(&ctx->release_tmp_ev, cudaEventDisableTiming);
     }
     if (ce != cudaSuccess) {
         (void)cudaGetLastError();
@@ -2331,6 +2670,13 @@ int nvfolio_cuda_create(const nvfolio_cuda_config_t *cfg, nvfolio_cuda_t **out) 
             ctx->pool_slots[i].lru_next = -1;
             ctx->pool_slots[i].hash_next = -1;
             ctx->free_stack[i] = s;
+            ce = cudaEventCreateWithFlags(&ctx->pool_slots[i].release_event, cudaEventDisableTiming);
+            if (ce != cudaSuccess) {
+                (void)cudaGetLastError();
+                err = cuda_err_to_errno(ce);
+                dev_guard_exit(&g);
+                goto fail;
+            }
         }
         ctx->free_top = (int32_t)ctx->vram_pool_pages;
     }
@@ -2375,6 +2721,11 @@ fail:
 void nvfolio_cuda_destroy(nvfolio_cuda_t *ctx) {
     if (!ctx) return;
 
+    pthread_mutex_lock(&ctx->pool_mu);
+    ctx->shutting_down = 1;
+    pthread_cond_broadcast(&ctx->pool_cond);
+    pthread_mutex_unlock(&ctx->pool_mu);
+
     if (ctx->worker_started) {
         pthread_mutex_lock(&ctx->queue_mu);
         ctx->stop_worker = 1;
@@ -2389,12 +2740,17 @@ void nvfolio_cuda_destroy(nvfolio_cuda_t *ctx) {
 
     if (ctx->h2d_stream) (void)cudaStreamSynchronize(ctx->h2d_stream);
     if (ctx->d2h_stream) (void)cudaStreamSynchronize(ctx->d2h_stream);
+    if (ctx->release_fence_stream) (void)cudaStreamSynchronize(ctx->release_fence_stream);
 
     if (ctx->pool_slots) {
         for (uint64_t i = 0; i < ctx->vram_pool_pages; i++) {
             if (ctx->pool_slots[i].inflight_batch) {
                 batch_unref(ctx, ctx->pool_slots[i].inflight_batch);
                 ctx->pool_slots[i].inflight_batch = NULL;
+            }
+            if (ctx->pool_slots[i].release_event) {
+                (void)cudaEventDestroy(ctx->pool_slots[i].release_event);
+                ctx->pool_slots[i].release_event = NULL;
             }
         }
     }
@@ -2411,6 +2767,10 @@ void nvfolio_cuda_destroy(nvfolio_cuda_t *ctx) {
         (void)cudaEventDestroy(ctx->last_h2d_event);
         ctx->last_h2d_event = NULL;
     }
+    if (ctx->release_tmp_ev) {
+        (void)cudaEventDestroy(ctx->release_tmp_ev);
+        ctx->release_tmp_ev = NULL;
+    }
     if (ctx->h2d_stream) {
         (void)cudaStreamDestroy(ctx->h2d_stream);
         ctx->h2d_stream = NULL;
@@ -2418,6 +2778,10 @@ void nvfolio_cuda_destroy(nvfolio_cuda_t *ctx) {
     if (ctx->d2h_stream) {
         (void)cudaStreamDestroy(ctx->d2h_stream);
         ctx->d2h_stream = NULL;
+    }
+    if (ctx->release_fence_stream) {
+        (void)cudaStreamDestroy(ctx->release_fence_stream);
+        ctx->release_fence_stream = NULL;
     }
     if (ctx->stg_slots) {
         for (uint32_t i = 0; i < ctx->staging_slots_cnt; i++) {
