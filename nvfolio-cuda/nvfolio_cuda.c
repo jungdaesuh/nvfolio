@@ -43,7 +43,8 @@ typedef enum {
 
 typedef struct {
     cudaEvent_t ev;
-    cudaStream_t stream;
+    unsigned long long stream_id;
+    int has_stream_id;
 } slot_rel_ev_t;
 
 typedef struct {
@@ -143,6 +144,7 @@ struct nvfolio_cuda {
     pthread_mutex_t pool_mu;
     pthread_cond_t pool_cond;
     int shutting_down;
+    int flushing;
     uint64_t vram_pool_pages;
     uint8_t *vram_pool_base;
     size_t vram_pool_bytes;
@@ -503,6 +505,13 @@ static void ev_list_sync_and_recycle(nvfolio_cuda_t *ctx, cudaEvent_t *evs, size
     free(evs);
 }
 
+static void batch_sync_wait_events(const nvfolio_cuda_batch_t *b) {
+    if (!b || !b->wait_events) return;
+    for (size_t i = 0; i < b->wait_event_count; i++) {
+        if (b->wait_events[i]) (void)cudaEventSynchronize(b->wait_events[i]);
+    }
+}
+
 /* ---------- Batch memory & refcount helpers ---------- */
 
 static void batch_free(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t *b) {
@@ -797,12 +806,13 @@ static void process_load_batch_uring(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t *
     }
 
     if (batch_err != 0) {
-        /* Drain all in-flight H2D DMA before publishing the error so callers can
-         * safely reuse or free dev_ptr immediately after wait_batch() returns. */
+        /* Drain all in-flight H2D DMA and any detached release wait events before publishing
+         * the error so callers can safely reuse/free dev_ptr and no release fence is dropped. */
         while (ctx->h2d_ring_cnt > 0) {
             (void)wait_oldest_h2d_slot(ctx);
         }
         (void)cudaStreamSynchronize(ctx->h2d_stream);
+        batch_sync_wait_events(b);
         ctx->has_h2d_event = 0;
     }
 
@@ -1032,12 +1042,13 @@ static void process_store_batch_uring(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t 
     }
 
     if (batch_err != 0) {
-        /* Drain any remaining D2H DMA before publishing the error so caller VRAM
-         * is never read after wait_batch() returns -errno. */
+        /* Drain any remaining D2H DMA and detached release wait events before publishing
+         * the error so caller VRAM is never read after wait_batch() returns -errno. */
         while (ctx->d2h_ring_cnt > 0) {
             (void)wait_oldest_d2h_slot(ctx);
         }
         (void)cudaStreamSynchronize(ctx->d2h_stream);
+        batch_sync_wait_events(b);
     }
 
     pthread_mutex_lock(&ctx->queue_mu);
@@ -1100,6 +1111,10 @@ static void process_batch_cufile(nvfolio_cuda_t *ctx, nvfolio_cuda_batch_t *b) {
             __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
             batch_err = cuda_err_to_errno(ce);
         }
+    }
+
+    if (batch_err != 0) {
+        batch_sync_wait_events(b);
     }
 
     pthread_mutex_lock(&ctx->queue_mu);
@@ -1210,8 +1225,7 @@ static int submit_batch_internal(nvfolio_cuda_t *ctx,
     int err = dev_guard_enter(ctx->device_id, &g);
     if (err != 0) {
         __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
-        free(b->xfers);
-        free(b);
+        batch_free(ctx, b);
         return err;
     }
 
@@ -1221,8 +1235,7 @@ static int submit_batch_internal(nvfolio_cuda_t *ctx,
         if (ce != cudaSuccess) {
             __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
             dev_guard_exit(&g);
-            free(b->xfers);
-            free(b);
+            batch_free(ctx, b);
             return cuda_err_to_errno(ce);
         }
         b->has_done_event = 1;
@@ -1884,7 +1897,9 @@ retry_phase1:
         nvfolio_cuda_batch_t *wb = NULL;
         int wb_rc = ev_rc;
         if (wb_rc == 0) {
-            wb_rc = submit_batch_internal(ctx, evict_xfers, n_dirty_victims, 1, 0, 1,
+            /* All dirty victims have pin_count==0, so every writer stream is already in evict_wait;
+             * omit use_src_stream=1 to avoid stalling unrelated dirty evictions on stream 0. */
+            wb_rc = submit_batch_internal(ctx, evict_xfers, n_dirty_victims, 1, 0, 0,
                                           (cudaStream_t)0, 0,
                                           evict_wait, n_evict_wait, 1, &wb);
         }
@@ -2180,8 +2195,10 @@ int nvfolio_cuda_pool_acquire(nvfolio_cuda_t *ctx,
                     pthread_mutex_unlock(&ctx->pool_mu);
 
                     nvfolio_cuda_batch_t *wb = NULL;
+                    /* Unpinned dirty victim already recorded every writer stream in evict_evs;
+                     * omit use_src_stream=1 to prevent cross-slot HOL stalls behind stream 0. */
                     int wb_rc = (ev_rc == 0)
-                        ? submit_batch_internal(ctx, &wb_xfer, 1, 1, 0, 1,
+                        ? submit_batch_internal(ctx, &wb_xfer, 1, 1, 0, 0,
                                                 (cudaStream_t)0, 0,
                                                 evict_evs, n_evict_evs, 1, &wb)
                         : ev_rc;
@@ -2359,17 +2376,43 @@ int nvfolio_cuda_pool_release_on_stream(nvfolio_cuda_t *ctx,
             ce = cudaEventRecord(ev, caller_stream);
         }
         if (ce == cudaSuccess) {
+            /* Key by physical stream ID (cudaStreamGetId) rather than raw cudaStream_t handle:
+             * cudaStreamPerThread aliases one sentinel handle across distinct per-thread streams,
+             * and cudaStreamDestroy+Create can reuse handle addresses. When ID query is unavailable,
+             * append without deduplicating so no active stream's release fence is ever overwritten. */
+            unsigned long long sid = 0ULL;
+            int has_sid = 0;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+            if (cudaStreamGetId(caller_stream, &sid) == cudaSuccess) {
+                has_sid = 1;
+            }
+#endif
             int replaced = 0;
-            for (size_t i = 0; i < sl->rel_ev_cnt; i++) {
-                if (sl->rel_evs[i].stream == caller_stream) {
-                    cudaEvent_t old_ev = sl->rel_evs[i].ev;
-                    sl->rel_evs[i].ev = ev;
-                    ev_pool_put(ctx, old_ev);
-                    replaced = 1;
-                    break;
+            if (has_sid) {
+                for (size_t i = 0; i < sl->rel_ev_cnt; i++) {
+                    if (sl->rel_evs[i].has_stream_id && sl->rel_evs[i].stream_id == sid) {
+                        cudaEvent_t old_ev = sl->rel_evs[i].ev;
+                        sl->rel_evs[i].ev = ev;
+                        ev_pool_put(ctx, old_ev);
+                        replaced = 1;
+                        break;
+                    }
                 }
             }
             if (!replaced) {
+                /* Reap already-completed events before growing so hot slots touched by
+                 * many ephemeral threads/streams stay bounded in memory. */
+                if (sl->rel_ev_cnt == sl->rel_ev_cap && sl->rel_ev_cnt > 0) {
+                    size_t w = 0;
+                    for (size_t i = 0; i < sl->rel_ev_cnt; i++) {
+                        if (cudaEventQuery(sl->rel_evs[i].ev) == cudaSuccess) {
+                            ev_pool_put(ctx, sl->rel_evs[i].ev);
+                        } else {
+                            sl->rel_evs[w++] = sl->rel_evs[i];
+                        }
+                    }
+                    sl->rel_ev_cnt = w;
+                }
                 if (sl->rel_ev_cnt == sl->rel_ev_cap) {
                     size_t ncap = (sl->rel_ev_cap > 0) ? (sl->rel_ev_cap * 2u) : 2u;
                     slot_rel_ev_t *grown = realloc(sl->rel_evs, ncap * sizeof(*grown));
@@ -2380,7 +2423,8 @@ int nvfolio_cuda_pool_release_on_stream(nvfolio_cuda_t *ctx,
                 }
                 if (sl->rel_ev_cnt < sl->rel_ev_cap) {
                     sl->rel_evs[sl->rel_ev_cnt].ev = ev;
-                    sl->rel_evs[sl->rel_ev_cnt].stream = caller_stream;
+                    sl->rel_evs[sl->rel_ev_cnt].stream_id = sid;
+                    sl->rel_evs[sl->rel_ev_cnt].has_stream_id = has_sid;
                     sl->rel_ev_cnt++;
                 } else {
                     ev_pool_put(ctx, ev);
@@ -2392,6 +2436,8 @@ int nvfolio_cuda_pool_release_on_stream(nvfolio_cuda_t *ctx,
             __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
             (void)cudaStreamSynchronize(caller_stream);
         }
+    } else {
+        __atomic_fetch_add(&ctx->stat_cuda_errors, 1, __ATOMIC_RELAXED);
     }
     sl->pin_count--;
     pool_lru_touch_locked(ctx, s);
@@ -2501,7 +2547,9 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
     }
 
     pthread_mutex_lock(&ctx->pool_mu);
-    while (pool_has_evicting_locked(ctx)) {
+    /* Serialize concurrent pool_flush() calls (ctx->flushing) so a second flusher cannot
+     * observe an emptied rel_evs list after the first detached wait events and overtake it. */
+    while (pool_has_evicting_locked(ctx) || ctx->flushing) {
         if (ctx->shutting_down) {
             pthread_mutex_unlock(&ctx->pool_mu);
             free(xfers);
@@ -2515,6 +2563,7 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
     pool_reap_loading_locked(ctx);
 
     size_t n_dirty = 0;
+    int any_snap_pinned = 0;
     cudaEvent_t *flush_wait = NULL;
     size_t n_flush_wait = 0, cap_flush_wait = 0;
     int ev_rc = 0;
@@ -2531,15 +2580,19 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
             slot_ids[n_dirty] = s;
             snap_gens[n_dirty] = sl->dirty_gen;
             snap_pinned[n_dirty] = (sl->pin_count > 0u) ? 1u : 0u;
+            if (snap_pinned[n_dirty]) any_snap_pinned = 1;
             n_dirty++;
         }
+    }
+    if (n_dirty > 0) {
+        ctx->flushing = 1;
     }
     pthread_mutex_unlock(&ctx->pool_mu);
 
     int rc = ev_rc;
     if (rc == 0 && n_dirty > 0) {
         nvfolio_cuda_batch_t *wb = NULL;
-        rc = submit_batch_internal(ctx, xfers, n_dirty, 1, 0, 1, (cudaStream_t)0, 0,
+        rc = submit_batch_internal(ctx, xfers, n_dirty, 1, 0, any_snap_pinned, (cudaStream_t)0, 0,
                                    flush_wait, n_flush_wait, 1, &wb);
         if (rc == 0) {
             free(flush_wait);
@@ -2556,22 +2609,25 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
         rc = sync_backing_files(ctx);
     }
 
-    pthread_mutex_lock(&ctx->pool_mu);
-    for (size_t i = 0; i < n_dirty; i++) {
-        pool_slot_t *sl = &ctx->pool_slots[slot_ids[i]];
-        sl->internal_pin_count--;
-        /* Clear dirty ONLY if no caller held a pin at snapshot time or completion time
-         * and no new dirty_gen was issued while writeback was in flight. */
-        if (rc == 0 && sl->dirty_gen == snap_gens[i] &&
-            !snap_pinned[i] && sl->pin_count == 0u) {
-            sl->dirty = 0;
+    if (n_dirty > 0) {
+        pthread_mutex_lock(&ctx->pool_mu);
+        for (size_t i = 0; i < n_dirty; i++) {
+            pool_slot_t *sl = &ctx->pool_slots[slot_ids[i]];
+            sl->internal_pin_count--;
+            /* Clear dirty ONLY if no caller held a pin at snapshot time or completion time
+             * and no new dirty_gen was issued while writeback was in flight. */
+            if (rc == 0 && sl->dirty_gen == snap_gens[i] &&
+                !snap_pinned[i] && sl->pin_count == 0u) {
+                sl->dirty = 0;
+            }
         }
+        if (rc == 0) {
+            __atomic_fetch_add(&ctx->stat_pool_dirty_writebacks, n_dirty, __ATOMIC_RELAXED);
+        }
+        ctx->flushing = 0;
+        pthread_cond_broadcast(&ctx->pool_cond);
+        pthread_mutex_unlock(&ctx->pool_mu);
     }
-    if (rc == 0 && n_dirty > 0) {
-        __atomic_fetch_add(&ctx->stat_pool_dirty_writebacks, n_dirty, __ATOMIC_RELAXED);
-    }
-    pthread_cond_broadcast(&ctx->pool_cond);
-    pthread_mutex_unlock(&ctx->pool_mu);
 
     free(xfers);
     free(slot_ids);
@@ -2861,6 +2917,7 @@ void nvfolio_cuda_destroy(nvfolio_cuda_t *ctx) {
             }
             for (size_t j = 0; j < ctx->pool_slots[i].rel_ev_cnt; j++) {
                 if (ctx->pool_slots[i].rel_evs[j].ev) {
+                    if (g_ok) (void)cudaEventSynchronize(ctx->pool_slots[i].rel_evs[j].ev);
                     (void)cudaEventDestroy(ctx->pool_slots[i].rel_evs[j].ev);
                 }
             }

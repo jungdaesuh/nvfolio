@@ -171,15 +171,20 @@ int nvfolio_cuda_pool_mark_dirty(nvfolio_cuda_t *ctx, uint64_t page_idx);
 /*
  * Decrement pin_count on a previously acquired VRAM pool folio, making it eligible
  * for LRU eviction once pin_count reaches 0. Automatically orders subsequent clean
- * slot reuse and writeback after GPU work already queued on the default CUDA stream (0).
- * Callers launching kernels on non-default streams MUST synchronize or call
- * nvfolio_cuda_pool_release_on_stream(). Returns -EINVAL if unpinned, -ENOENT if absent.
+ * slot reuse and writeback after GPU work already queued on the legacy default CUDA
+ * stream (0). Callers launching kernels on non-blocking streams, cudaStreamPerThread
+ * (including --default-stream per-thread builds), or distinct streams MUST synchronize
+ * or call nvfolio_cuda_pool_release_on_stream(). Returns -EINVAL if unpinned, -ENOENT if absent.
  */
 int nvfolio_cuda_pool_release(nvfolio_cuda_t *ctx, uint64_t page_idx);
 
 /*
  * Same as nvfolio_cuda_pool_release(), but orders subsequent slot reuse and writeback
- * after GPU work already queued on caller_stream (stream 0 or any non-default stream).
+ * after GPU work already queued on caller_stream (stream 0, cudaStreamPerThread, or any
+ * caller stream). Per-slot fences are keyed by physical CUDA stream ID (cudaStreamGetId).
+ * Note: libnvfolio_cuda is compiled in legacy default-stream mode, so callers compiled
+ * with --default-stream per-thread MUST pass explicit cudaStreamPerThread rather than
+ * literal (cudaStream_t)0 (which always names cudaStreamLegacy across the C ABI).
  */
 int nvfolio_cuda_pool_release_on_stream(nvfolio_cuda_t *ctx,
                                         uint64_t page_idx,

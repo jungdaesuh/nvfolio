@@ -34,7 +34,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 WORKERS="${TLC_WORKERS:-8}"
 PASSED=0
 FAILED=0
-EXPECTED_TOTAL=37
+EXPECTED_TOTAL=44
 
 run_tlc() {
     local spec="$1"
@@ -150,6 +150,12 @@ echo "--- Positive Protocol Proofs (Phase 4: Split Batch-Prefetch + Dynamic Mult
 check_positive "arena_batch_prefetch_and_lending_fixed" \
     "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_fixed.cfg" "$WORKERS"
 
+echo "--- Positive Protocol Proofs (nvfolio-cuda: Per-Slot Stream-ID Release, Flush Serialization, HOL Isolation) ---"
+check_positive "cuda_pool_release_1slot_conc_fixed" \
+    "CudaPoolRelease.tla" "CudaPoolRelease_fixed_1slot_conc.cfg" "$WORKERS"
+check_positive "cuda_pool_release_2slot_hol_fixed" \
+    "CudaPoolRelease.tla" "CudaPoolRelease_fixed_2slot_hol.cfg" "$WORKERS"
+
 echo "--- Negative Anti-Vacuity Regression Proofs (every known bug MUST fail!) ---"
 check_negative "neg_ce1_zombie_evicting" \
     "ce1_zombie_evicting.tla" "ce1_zombie.cfg" 1 \
@@ -223,6 +229,125 @@ check_negative "neg_p4_direct_budget_transfer_breach" \
 check_negative "neg_p4_batch_destroy_hang" \
     "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_buggy_destroy.cfg" 1 \
     "Error: Deadlock reached."
+check_negative "neg_cuda_n5_per_thread_handle_alias" \
+    "CudaPoolRelease.tla" "CudaPoolRelease_buggy_handle_alias.cfg" 4 \
+    "Error: Invariant NoInFlightReaderClobbered is violated."
+check_negative "neg_cuda_n1_shared_fence_hol_stall" \
+    "CudaPoolRelease.tla" "CudaPoolRelease_buggy_shared_fence.cfg" 4 \
+    "Error: Invariant NoCrossSlotHolStall is violated."
+check_negative "neg_cuda_f2_flush_clears_pinned_dirty" \
+    "CudaPoolRelease.tla" "CudaPoolRelease_buggy_flush_pin.cfg" 4 \
+    "Error: Invariant NoLostDirtyWrite is violated."
+check_negative "neg_cuda_c1_err_drop_wait_events" \
+    "CudaPoolRelease.tla" "CudaPoolRelease_buggy_err_drop_wait.cfg" 4 \
+    "Error: Invariant NoInFlightReaderClobbered is violated."
+check_negative "neg_cuda_n6_concurrent_flush_theft" \
+    "CudaPoolRelease.tla" "CudaPoolRelease_buggy_concurrent_flush.cfg" 4 \
+    "Error: Invariant NoStaleWriteback is violated."
+
+LEAN_BIN_EXPLICIT="${LEAN_BIN:-}"
+LEAN_BIN="$LEAN_BIN_EXPLICIT"
+if [[ -n "$LEAN_BIN" ]]; then
+    if resolved="$(command -v -- "$LEAN_BIN" 2>/dev/null)" && [[ -x "$resolved" ]]; then
+        LEAN_BIN="$resolved"
+    else
+        echo "ERROR: LEAN_BIN='$LEAN_BIN_EXPLICIT' not found or not executable" >&2
+        exit 2
+    fi
+else
+    if command -v lean >/dev/null 2>&1; then
+        LEAN_BIN="$(command -v lean)"
+    elif [[ -x "$HOME/.elan/bin/lean" ]]; then
+        LEAN_BIN="$HOME/.elan/bin/lean"
+    fi
+fi
+shopt -s nullglob
+LEAN_FILES=("$SCRIPT_DIR"/lean/*.lean)
+shopt -u nullglob
+if [[ "${#LEAN_FILES[@]}" -gt 0 ]]; then
+    if [[ -n "$LEAN_BIN" && -x "$LEAN_BIN" ]]; then
+        echo "--- Machine-Checked Lean 4 Proofs ($("$LEAN_BIN" --version | head -n 1)) ---"
+        for lean_file in "${LEAN_FILES[@]}"; do
+            EXPECTED_TOTAL=$((EXPECTED_TOTAL + 1))
+            lean_base="$(basename "$lean_file" .lean)"
+            LEAN_LOG="$WORK_DIR/lean_${lean_base}.log"
+            set +e
+            "$LEAN_BIN" -DwarningAsError=true "$lean_file" >"$LEAN_LOG" 2>&1
+            lean_rc=$?
+            set -e
+            # Verify: (1) zero warnings/sorry via -DwarningAsError=true, (2) no custom `axiom` or
+            # `native_decide` in Lean source, (3) every `theorem` has a `#print axioms` check, and
+            # (4) only standard axioms {propext, Classical.choice, Quot.sound} appear.
+            axiom_check_ok=1
+            thm_count=0
+            if [[ "$lean_rc" -eq 0 ]]; then
+                thm_count="$(grep -cE "does not depend on any axioms|depends on axioms:" "$LEAN_LOG" || true)"
+                if [[ "$thm_count" -lt 1 ]]; then
+                    axiom_check_ok=0
+                elif ! python3 - "$lean_file" "$LEAN_LOG" "$thm_count" <<'PY'
+import re, sys
+
+def strip_lean_comments(src: str) -> str:
+    out = []
+    i, n, depth = 0, len(src), 0
+    while i < n:
+        if depth == 0 and src[i:i+2] == "--":
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+        elif src[i:i+2] == "/-":
+            depth += 1
+            i += 2
+        elif depth > 0 and src[i:i+2] == "-/":
+            depth -= 1
+            i += 2
+        elif depth == 0:
+            out.append(src[i])
+            i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+allowed = {"propext", "Classical.choice", "Quot.sound"}
+lean_src = strip_lean_comments(open(sys.argv[1], "r", encoding="utf-8").read())
+log_txt = open(sys.argv[2], "r", encoding="utf-8").read()
+printed_n = int(sys.argv[3])
+
+if re.search(r"(?m)^\s*(?:private\s+|protected\s+)?axiom\b", lean_src):
+    sys.stderr.write("Disallowed custom axiom declaration in Lean source\n")
+    sys.exit(1)
+if re.search(r"\bnative_decide\b", lean_src):
+    sys.stderr.write("Disallowed native_decide in Lean source\n")
+    sys.exit(1)
+declared_thms = len(re.findall(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\b", lean_src))
+if declared_thms < 1 or printed_n < declared_thms:
+    sys.stderr.write(f"Incomplete #print axioms coverage: printed={printed_n} < declared={declared_thms}\n")
+    sys.exit(1)
+if re.search(r"\bsorryAx\b", log_txt):
+    sys.stderr.write("sorryAx found in Lean axiom output\n")
+    sys.exit(1)
+for m in re.finditer(r"depends on axioms:\s*\[([^\]]*)\]", log_txt):
+    axioms = {tok.strip() for tok in m.group(1).split(",") if tok.strip()}
+    if not axioms.issubset(allowed):
+        sys.stderr.write(f"Disallowed axioms: {sorted(axioms - allowed)}\n")
+        sys.exit(1)
+PY
+                then
+                    axiom_check_ok=0
+                fi
+            fi
+            if [[ "$lean_rc" -eq 0 && "$axiom_check_ok" -eq 1 ]]; then
+                printf "  [PASS] %-40s (%d theorems, standard axioms only, -DwarningAsError)\n" "lean4_${lean_base}" "$thm_count"
+                PASSED=$((PASSED + 1))
+            else
+                printf "  [FAIL] %-40s (Lean 4 proof failed, warning/sorry, or disallowed axiom!)\n" "lean4_${lean_base}" >&2
+                cat "$LEAN_LOG" >&2
+                FAILED=$((FAILED + 1))
+            fi
+        done
+    else
+        echo "--- Lean 4 Proofs: skipped (lean not found in PATH or ~/.elan/bin) ---"
+    fi
+fi
 
 echo "=== Formal Gate Summary: evaluated=$((PASSED + FAILED))/$EXPECTED_TOTAL passed=$PASSED failed=$FAILED ==="
 if [[ "$FAILED" -ne 0 || "$PASSED" -ne "$EXPECTED_TOTAL" ]]; then
