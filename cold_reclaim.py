@@ -6,15 +6,42 @@ exclusive user flock, and writes <=64 MiB chunks with live re-checks per chunk.
 """
 from __future__ import annotations
 
-import argparse, contextlib, dataclasses, errno, fcntl, json, math, os, stat, sys, time, warnings
+import argparse, contextlib, dataclasses, errno, fcntl, fnmatch, json, math, os, stat, sys, time, warnings
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
+
+TASK_COMM_MAX_BYTES = 15  # Linux TASK_COMM_LEN (16) minus NUL terminator.
+_GLOB_CHARS = frozenset("*?[")
 
 DEFAULT_PROTECTED_COMMS = frozenset({
     "julia", "python", "python3", "python3.*", "mpirun",
     "cargo", "rustc", "gcc", "g++", "cc1", "cc1plus", "clang", "ninja", "make",
     "nvcc", "vllm", "llama-server", "bench_memtier", "test_memtier", "nvfoliod",
 })
+
+
+def _truncate_comm_bytes(name: str, max_bytes: int = TASK_COMM_MAX_BYTES) -> str:
+    """Truncate a process name to at most Linux TASK_COMM_LEN - 1 (15) UTF-8 bytes."""
+    raw = name.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return name
+    return raw[:max_bytes].decode("utf-8", errors="replace")
+
+
+def _normalize_protected_entry(entry: str) -> str:
+    """Normalize a --protect / NVFOLIO_PROTECT_COMMS entry to Linux 15-byte /proc/<pid>/comm length.
+
+    Non-glob entries are UTF-8 byte-truncated to 15 bytes so long binary names match kernel comm.
+    Glob patterns (containing '*', '?', or '[') are preserved verbatim unless their literal prefix
+    before the first wildcard already exceeds 15 UTF-8 bytes, in which case that prefix is truncated.
+    """
+    first_glob = min((idx for idx, ch in enumerate(entry) if ch in _GLOB_CHARS), default=-1)
+    if first_glob == -1:
+        return _truncate_comm_bytes(entry)
+    prefix = entry[:first_glob]
+    if len(prefix.encode("utf-8")) > TASK_COMM_MAX_BYTES:
+        return _truncate_comm_bytes(prefix)
+    return entry
 
 
 def resolve_protected_comms(
@@ -24,12 +51,12 @@ def resolve_protected_comms(
     base: Iterable[str] = DEFAULT_PROTECTED_COMMS,
 ) -> frozenset[str]:
     """Merge default protected process comms with NVFOLIO_PROTECT_COMMS and CLI --protect entries."""
-    merged = set(base)
+    merged = {_normalize_protected_entry(b) for b in base if b}
     raw_env = os.environ.get(env_var, "")
     for item in (*raw_env.split(","), *(tok for arg in extra_comms for tok in arg.split(","))):
         cleaned = item.strip()
         if cleaned:
-            merged.add(cleaned)
+            merged.add(_normalize_protected_entry(cleaned))
     return frozenset(merged)
 MIB, GIB, PAGE_SIZE, MIN_RECLAIM_BYTES = 1024**2, 1024**3, 4096, 16 * 1024**2
 MAX_CHUNK_MIB, MAX_SAMPLE_SEC = 64.0, 60.0
@@ -253,7 +280,19 @@ def read_self_cgroup_name(self_cgroup_path: Path = Path("/proc/self/cgroup")) ->
 
 
 def _is_protected(comm: str, protected: frozenset[str]) -> bool:
-    return comm in protected or ("python3" in protected and comm.startswith("python3.")) or any(p.endswith("*") and comm.startswith(p[:-1]) for p in protected)
+    comm_trunc = _truncate_comm_bytes(comm)
+    if comm in protected or comm_trunc in protected:
+        return True
+    if "python3" in protected and comm.startswith("python3."):
+        return True
+    for raw_pat in protected:
+        pat = _normalize_protected_entry(raw_pat)
+        if any(ch in pat for ch in _GLOB_CHARS):
+            if fnmatch.fnmatchcase(comm, pat) or fnmatch.fnmatchcase(comm_trunc, pat):
+                return True
+        elif comm == pat or comm_trunc == pat:
+            return True
+    return False
 
 
 def _probe_scope_at(
@@ -312,8 +351,17 @@ def discover_tmux_scopes(
                         probe_errors += 1
                     else:
                         cpu_before[name] = u0
-                except (OSError, ValueError):
+                except (FileNotFoundError, ProcessLookupError, ValueError):
                     probe_errors += 1
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ESRCH):
+                        probe_errors += 1
+                    else:
+                        raise DiscoveryError(
+                            exc.errno,
+                            f"failed to probe tmux scope {app_slice_dir / name}: {exc.strerror or exc}",
+                            str(app_slice_dir / name),
+                        ) from exc
             if not cpu_before:
                 raise DiscoveryError(
                     errno.EIO,
@@ -331,8 +379,17 @@ def discover_tmux_scopes(
                         probe_errors += 1
                     else:
                         infos.append(ScopeInfo(name, app_slice_dir / name, mem, anon, swap, max(0.0, (cpu_a - before_u) / elapsed_u * 100.0), comms, name in self_parts, psi, cpu_a, t1))
-                except (OSError, ValueError):
+                except (FileNotFoundError, ProcessLookupError, ValueError):
                     probe_errors += 1
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ESRCH):
+                        probe_errors += 1
+                    else:
+                        raise DiscoveryError(
+                            exc.errno,
+                            f"failed to probe tmux scope {app_slice_dir / name}: {exc.strerror or exc}",
+                            str(app_slice_dir / name),
+                        ) from exc
             if not infos and probe_errors > 0:
                 raise DiscoveryError(
                     errno.EIO,
@@ -489,16 +546,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--lock-file", type=Path, default=None, help="Exclusive flock file path.")
     p.add_argument("--json", action="store_true", help="Emit structured JSON summary.")
     a = p.parse_args(argv)
-    _check_float("sample_sec", a.sample_sec, allow_zero=False, max_val=MAX_SAMPLE_SEC)
-    _check_float("chunk_mib", a.chunk_mib, allow_zero=False, max_val=MAX_CHUNK_MIB)
-    _check_float("idle_cpu_pct", a.idle_cpu_pct)
-    _check_float("max_psi_avg10", a.max_psi_avg10, max_val=100.0)
-    if a.max_host_psi_avg10 is not None:
-        _check_float("max_host_psi_avg10", a.max_host_psi_avg10, max_val=100.0)
-    _scaled_bytes("min_anon_mib", a.min_anon_mib, MIB)
-    _scaled_bytes("keep_warm_mib", a.keep_warm_mib, MIB)
-    _scaled_bytes("max_reclaim_gib", a.max_reclaim_gib, GIB)
-    _scaled_bytes("min_swap_free_gib", a.min_swap_free_gib, GIB)
+    mode_label = "apply" if a.apply else "dry_run"
+
+    def _emit_cli_error(exc: Exception, *, scopes_scanned: int = 0, scopes_planned: int = 0) -> int:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        if a.json:
+            err_payload: dict[str, object] = {
+                "mode": mode_label,
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "scopes_scanned": scopes_scanned,
+                "scopes_planned": scopes_planned,
+            }
+            if isinstance(exc, OSError) and exc.errno is not None:
+                err_payload["errno"] = exc.errno
+            print(json.dumps(err_payload, indent=2, allow_nan=False))
+        return 2
+
+    try:
+        _check_float("sample_sec", a.sample_sec, allow_zero=False, max_val=MAX_SAMPLE_SEC)
+        if _align(_scaled_bytes("chunk_mib", a.chunk_mib, MIB, allow_zero=False, max_val=MAX_CHUNK_MIB)) < PAGE_SIZE:
+            raise ValueError(f"chunk_mib too small (< 1 page): {a.chunk_mib!r}")
+        _check_float("idle_cpu_pct", a.idle_cpu_pct)
+        _check_float("max_psi_avg10", a.max_psi_avg10, max_val=100.0)
+        if a.max_host_psi_avg10 is not None:
+            _check_float("max_host_psi_avg10", a.max_host_psi_avg10, max_val=100.0)
+        _scaled_bytes("min_anon_mib", a.min_anon_mib, MIB)
+        _scaled_bytes("keep_warm_mib", a.keep_warm_mib, MIB)
+        _scaled_bytes("max_reclaim_gib", a.max_reclaim_gib, GIB)
+        _scaled_bytes("min_swap_free_gib", a.min_swap_free_gib, GIB)
+    except ValueError as exc:
+        if a.json:
+            return _emit_cli_error(exc)
+        raise
     uid = os.getuid()
     app_slice = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice")
     protected = resolve_protected_comms(a.protect)
@@ -506,22 +586,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         idle_cpu_pct=a.idle_cpu_pct, keep_warm_mib=a.keep_warm_mib, min_swap_free_gib=a.min_swap_free_gib,
         max_psi_avg10=a.max_psi_avg10, max_host_psi_avg10=a.max_host_psi_avg10, protected_comms=protected,
     )
-    before = read_mem_snapshot(allow_no_psi=a.allow_no_psi)
     try:
+        before = read_mem_snapshot(allow_no_psi=a.allow_no_psi)
         scopes = discover_tmux_scopes(app_slice, sample_sec=a.sample_sec, self_scope_name=read_self_cgroup_path(), allow_no_psi=a.allow_no_psi)
     except DiscoveryError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        return _emit_cli_error(exc)
+    except (OSError, ValueError) as exc:
         if a.json:
-            print(json.dumps({"mode": "apply" if a.apply else "dry_run", "error": str(exc), "scopes_scanned": 0, "scopes_planned": 0}, indent=2, allow_nan=False))
-        return 2
-    plan, swap_hr = build_reclaim_plan(scopes, before, min_anon_mib=a.min_anon_mib, max_reclaim_gib=a.max_reclaim_gib, **shared)
+            return _emit_cli_error(exc)
+        raise
+    try:
+        plan, swap_hr = build_reclaim_plan(scopes, before, min_anon_mib=a.min_anon_mib, max_reclaim_gib=a.max_reclaim_gib, **shared)
+    except ValueError as exc:
+        if a.json:
+            return _emit_cli_error(exc, scopes_scanned=len(scopes))
+        raise
+    if a.apply and not plan and not a.allow_no_psi:
+        if not math.isfinite(before.psi_some_avg10):
+            print(
+                "WARNING: host memory PSI is unavailable; --apply skipped all scopes "
+                "(pass --allow-no-psi to override missing PSI).",
+                file=sys.stderr,
+            )
+        elif scopes and any(not math.isfinite(sc.psi_some_avg10) for sc in scopes):
+            missing_psi_n = sum(1 for sc in scopes if not math.isfinite(sc.psi_some_avg10))
+            print(
+                f"WARNING: memory PSI unavailable for {missing_psi_n}/{len(scopes)} scope(s); "
+                "--apply skipped all scopes (pass --allow-no-psi to override missing PSI).",
+                file=sys.stderr,
+            )
     results, locked, t0 = [], False, time.monotonic()
     if a.apply and plan:
         try:
             results = execute_reclaim_plan(plan, chunk_mib=a.chunk_mib, lock_path=a.lock_file, allow_no_psi=a.allow_no_psi, **shared)
         except ReclaimLockError:
             locked = True
-    elapsed, after = time.monotonic() - t0, read_mem_snapshot(allow_no_psi=a.allow_no_psi)
+        except (OSError, ValueError) as exc:
+            if a.json or isinstance(exc, OSError):
+                return _emit_cli_error(exc, scopes_scanned=len(scopes), scopes_planned=len(plan))
+            raise
+    try:
+        elapsed, after = time.monotonic() - t0, read_mem_snapshot(allow_no_psi=a.allow_no_psi)
+    except (OSError, ValueError) as exc:
+        if a.json:
+            return _emit_cli_error(exc, scopes_scanned=len(scopes), scopes_planned=len(plan))
+        raise
     planned_mib = sum(it.request_bytes for it in plan) / MIB
     scope_freed_mib = sum(max(0, r.mem_before_bytes - r.mem_after_bytes) for r in results) / MIB
     host_avail_delta_mib = (after.mem_available_bytes - before.mem_available_bytes) / MIB

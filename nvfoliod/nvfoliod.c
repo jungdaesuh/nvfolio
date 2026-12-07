@@ -132,12 +132,86 @@ static int vma_cmp(const void *a, const void *b) {
     return (va->end > vb->end) - (va->end < vb->end);
 }
 
-int nvfoliod_parse_maps_fp(FILE *fp, nvfoliod_vma_table_t *out) {
+static int vmflags_line_has_unsafe(const char *flags_str) {
+    const char *p = flags_str;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char *tok = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t tlen = (size_t)(p - tok);
+        if (tlen == 2u) {
+            /* Reject userfaultfd (um/uw/ui/uf), mlock (lo/lf), device/IO/PFN/mixed
+             * (io/pf/mm), shared (sh/ms), hugetlb (ht), stack (gd), exec (ex),
+             * and shadow stack (ss). */
+            if ((tok[0] == 'u' && (tok[1] == 'm' || tok[1] == 'w' ||
+                                   tok[1] == 'i' || tok[1] == 'f')) ||
+                (tok[0] == 'l' && (tok[1] == 'o' || tok[1] == 'f')) ||
+                (tok[0] == 'i' && tok[1] == 'o') ||
+                (tok[0] == 'p' && tok[1] == 'f') ||
+                (tok[0] == 's' && (tok[1] == 'h' || tok[1] == 's')) ||
+                (tok[0] == 'm' && (tok[1] == 's' || tok[1] == 'm')) ||
+                (tok[0] == 'h' && tok[1] == 't') ||
+                (tok[0] == 'g' && tok[1] == 'd') ||
+                (tok[0] == 'e' && tok[1] == 'x')) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int line_starts_vma_header(const char *line) {
+    const char *p = line;
+    if (!isxdigit((unsigned char)*p)) return 0;
+    while (isxdigit((unsigned char)*p)) p++;
+    if (*p != '-') return 0;
+    p++;
+    if (!isxdigit((unsigned char)*p)) return 0;
+    while (isxdigit((unsigned char)*p)) p++;
+    return (*p == ' ' || *p == '\t') ? 1 : 0;
+}
+
+static int append_pending_vma(nvfoliod_vma_table_t *tmp,
+                              const nvfoliod_vma_t *pending,
+                              int *has_pending,
+                              int *pending_rejected,
+                              int *pending_saw_vmflags,
+                              int require_vmflags) {
+    int eligible = (*has_pending && !*pending_rejected &&
+                    (!require_vmflags || *pending_saw_vmflags));
+    *has_pending = 0;
+    *pending_rejected = 0;
+    *pending_saw_vmflags = 0;
+    if (!eligible) return 0;
+
+    if (tmp->count >= NVFOLIOD_MAX_VMAS) {
+        tmp->truncated = 1;
+        return 1;
+    }
+    if (tmp->count == tmp->cap) {
+        size_t new_cap = tmp->cap ? tmp->cap * 2u : 64u;
+        if (new_cap > NVFOLIOD_MAX_VMAS) new_cap = NVFOLIOD_MAX_VMAS;
+        nvfoliod_vma_t *nv = realloc(tmp->vmas, new_cap * sizeof(*nv));
+        if (!nv) return -ENOMEM;
+        tmp->vmas = nv;
+        tmp->cap = new_cap;
+    }
+    tmp->vmas[tmp->count++] = *pending;
+    return 0;
+}
+
+static int parse_proc_maps_internal(FILE *fp, int require_vmflags, nvfoliod_vma_table_t *out) {
     if (!fp || !out) return -EINVAL;
     if (ferror(fp)) return -EIO;
 
     nvfoliod_vma_table_t tmp;
     memset(&tmp, 0, sizeof(tmp));
+
+    nvfoliod_vma_t pending = { 0, 0 };
+    int has_pending = 0;
+    int pending_rejected = 0;
+    int pending_saw_vmflags = 0;
 
     char line[1024];
     while (fgets(line, sizeof(line), fp) != NULL) {
@@ -154,7 +228,48 @@ int nvfoliod_parse_maps_fp(FILE *fp, nvfoliod_vma_table_t *out) {
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
             line[--len] = '\0';
         }
-        if (line_trunc) continue; /* Never trust truncated maps pathnames (fail closed). */
+        if (line_trunc) {
+            if (strncmp(line, "VmFlags:", 8) == 0 || strncmp(line, "Locked:", 7) == 0) {
+                /* Fail closed if VmFlags/Locked metadata for the active VMA was truncated. */
+                if (has_pending) pending_rejected = 1;
+            } else if (line_starts_vma_header(line)) {
+                /* Flush prior VMA cleanly, then skip this truncated header fail-closed. */
+                int frc = append_pending_vma(&tmp, &pending, &has_pending,
+                                             &pending_rejected, &pending_saw_vmflags,
+                                             require_vmflags);
+                if (frc < 0) {
+                    nvfoliod_vma_table_free(&tmp);
+                    return frc;
+                }
+                if (frc > 0) break;
+            }
+            continue;
+        }
+
+        if (strncmp(line, "VmFlags:", 8) == 0) {
+            if (has_pending) {
+                pending_saw_vmflags = 1;
+                if (vmflags_line_has_unsafe(line + 8)) {
+                    pending_rejected = 1;
+                }
+            }
+            continue;
+        }
+        if (strncmp(line, "Locked:", 7) == 0) {
+            if (has_pending) {
+                const char *q = line + 7;
+                while (*q == ' ' || *q == '\t') q++;
+                char *end = NULL;
+                errno = 0;
+                unsigned long long locked_kb = strtoull(q, &end, 10);
+                if (errno != 0 || end == q || locked_kb > 0) {
+                    pending_rejected = 1;
+                }
+            }
+            continue;
+        }
+
+        if (!isxdigit((unsigned char)line[0])) continue;
 
         unsigned long long start = 0, end = 0, offset = 0, inode = 0;
         char perms[8] = {0};
@@ -163,35 +278,41 @@ int nvfoliod_parse_maps_fp(FILE *fp, nvfoliod_vma_table_t *out) {
         int n = sscanf(line, "%llx-%llx %7s %llx %31s %llu%n",
                        &start, &end, perms, &offset, dev, &inode, &consumed);
         if (n < 6) continue;
+
+        /* Any new VMA header terminates the preceding VMA block (even if ineligible). */
+        int frc = append_pending_vma(&tmp, &pending, &has_pending,
+                                     &pending_rejected, &pending_saw_vmflags,
+                                     require_vmflags);
+        if (frc < 0) {
+            nvfoliod_vma_table_free(&tmp);
+            return frc;
+        }
+        if (frc > 0) break;
+
         if (line[consumed] != '\0' && !isspace((unsigned char)line[consumed])) continue;
         if (start >= end || (start & 4095ULL) != 0 || (end & 4095ULL) != 0) continue;
         if (strcmp(perms, "rw-p") != 0) continue;
         if (strcmp(dev, "00:00") != 0 || inode != 0) continue;
         if (!is_eligible_anon_path(line + consumed)) continue;
 
-        if (tmp.count >= NVFOLIOD_MAX_VMAS) {
-            tmp.truncated = 1;
-            break;
-        }
-        if (tmp.count == tmp.cap) {
-            size_t new_cap = tmp.cap ? tmp.cap * 2u : 64u;
-            if (new_cap > NVFOLIOD_MAX_VMAS) new_cap = NVFOLIOD_MAX_VMAS;
-            nvfoliod_vma_t *nv = realloc(tmp.vmas, new_cap * sizeof(*nv));
-            if (!nv) {
-                nvfoliod_vma_table_free(&tmp);
-                return -ENOMEM;
-            }
-            tmp.vmas = nv;
-            tmp.cap = new_cap;
-        }
-        tmp.vmas[tmp.count].start = (uint64_t)start;
-        tmp.vmas[tmp.count].end = (uint64_t)end;
-        tmp.count++;
+        pending.start = (uint64_t)start;
+        pending.end = (uint64_t)end;
+        has_pending = 1;
+        pending_rejected = 0;
+        pending_saw_vmflags = 0;
     }
 
     if (ferror(fp)) {
         nvfoliod_vma_table_free(&tmp);
         return -EIO;
+    }
+
+    int final_rc = append_pending_vma(&tmp, &pending, &has_pending,
+                                      &pending_rejected, &pending_saw_vmflags,
+                                      require_vmflags);
+    if (final_rc < 0) {
+        nvfoliod_vma_table_free(&tmp);
+        return final_rc;
     }
 
     if (tmp.count > 1) {
@@ -205,10 +326,16 @@ int nvfoliod_parse_maps_fp(FILE *fp, nvfoliod_vma_table_t *out) {
     return 0;
 }
 
+int nvfoliod_parse_maps_fp(FILE *fp, nvfoliod_vma_table_t *out) {
+    return parse_proc_maps_internal(fp, 0, out);
+}
+
+int nvfoliod_parse_smaps_fp(FILE *fp, nvfoliod_vma_table_t *out) {
+    return parse_proc_maps_internal(fp, 1, out);
+}
+
 static void vma_commit_update(nvfoliod_vma_table_t *dst,
                               nvfoliod_vma_table_t *fresh,
-                              size_t *vma_cursor,
-                              uint64_t *off_cursor,
                               int *out_changed) {
     int changed = (fresh->count != dst->count ||
                    fresh->fingerprint != dst->fingerprint ||
@@ -218,17 +345,11 @@ static void vma_commit_update(nvfoliod_vma_table_t *dst,
     nvfoliod_vma_table_free(dst);
     *dst = *fresh;
     memset(fresh, 0, sizeof(*fresh));
-    if (changed) {
-        if (vma_cursor) *vma_cursor = 0;
-        if (off_cursor) *off_cursor = 0;
-    }
     if (out_changed) *out_changed = changed;
 }
 
 int nvfoliod_vma_refresh_from_fp(FILE *fp,
                               nvfoliod_vma_table_t *tbl,
-                              size_t *vma_cursor,
-                              uint64_t *off_cursor,
                               int *out_changed) {
     if (out_changed) *out_changed = 0;
     if (!fp || !tbl) return -EINVAL;
@@ -240,7 +361,7 @@ int nvfoliod_vma_refresh_from_fp(FILE *fp,
         nvfoliod_vma_table_free(&fresh);
         return rc;
     }
-    vma_commit_update(tbl, &fresh, vma_cursor, off_cursor, out_changed);
+    vma_commit_update(tbl, &fresh, out_changed);
     return 0;
 }
 
@@ -252,6 +373,22 @@ void nvfoliod_vma_table_free(nvfoliod_vma_table_t *tbl) {
     tbl->cap = 0;
     tbl->fingerprint = 0;
     tbl->truncated = 0;
+}
+
+static int vma_table_has_exact_bounds(const nvfoliod_vma_table_t *tbl,
+                                      uint64_t start,
+                                      uint64_t end) {
+    if (!tbl || tbl->count == 0 || start >= end) return 0;
+    size_t lo = 0, hi = tbl->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (tbl->vmas[mid].start < start) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo < tbl->count && tbl->vmas[lo].start == start && tbl->vmas[lo].end == end) ? 1 : 0;
 }
 
 int nvfoliod_vma_allows_range(const nvfoliod_vma_table_t *tbl, uint64_t addr, size_t len) {
@@ -427,15 +564,14 @@ uint64_t nvfoliod_demote_target_share(uint64_t remaining_budget,
 size_t nvfoliod_plan_demote_iovs(const nvfoliod_vma_table_t *tbl,
                               size_t folio_size,
                               uint64_t budget_bytes,
-                              size_t *vma_cursor,
-                              uint64_t *off_cursor,
+                              uint64_t *next_vaddr_cursor,
                               nvfoliod_addr_skip_fn should_skip,
                               void *skip_ctx,
                               struct iovec *out_iovs,
                               size_t max_iovs,
                               uint64_t *out_queued_bytes) {
     if (out_queued_bytes) *out_queued_bytes = 0;
-    if (!tbl || tbl->count == 0 || !vma_cursor || !off_cursor || !out_iovs ||
+    if (!tbl || tbl->count == 0 || !next_vaddr_cursor || !out_iovs ||
         folio_size == 0 || (folio_size & (folio_size - 1u)) != 0 ||
         max_iovs == 0 || budget_bytes < folio_size) {
         return 0;
@@ -446,32 +582,40 @@ size_t nvfoliod_plan_demote_iovs(const nvfoliod_vma_table_t *tbl,
     uint64_t queued = 0;
     size_t scanned = 0;
 
+    /* Locate first VMA whose end lies strictly above *next_vaddr_cursor. */
+    size_t lo = 0, hi = tbl->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (tbl->vmas[mid].end <= *next_vaddr_cursor) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    size_t idx = lo;
+    if (idx >= tbl->count) {
+        *next_vaddr_cursor = 0;
+        idx = 0;
+    }
+
     for (size_t visited = 0;
          visited < tbl->count &&
          queued <= budget_bytes - folio_size &&
          scanned < NVFOLIOD_MAX_DEMOTE_SCAN_FOLIOS;
          visited++) {
-        if (*vma_cursor >= tbl->count) {
-            *vma_cursor = 0;
-            *off_cursor = 0;
-        }
-        nvfoliod_vma_t v = tbl->vmas[*vma_cursor];
-        if (v.start > UINT64_MAX - fmask) {
-            *vma_cursor = (*vma_cursor + 1u) % tbl->count;
-            *off_cursor = 0;
-            continue;
-        }
-        uint64_t astart = (v.start + fmask) & ~fmask;
-        if (astart >= v.end || (v.end - astart) < folio_size ||
-            *off_cursor >= (v.end - astart)) {
-            *vma_cursor = (*vma_cursor + 1u) % tbl->count;
-            *off_cursor = 0;
-            continue;
+        nvfoliod_vma_t v = tbl->vmas[idx];
+        uint64_t cur = v.end;
+        if (v.start <= UINT64_MAX - fmask) {
+            uint64_t astart = (v.start + fmask) & ~fmask;
+            uint64_t start_at = (*next_vaddr_cursor > astart) ? *next_vaddr_cursor : astart;
+            if (start_at <= UINT64_MAX - fmask) {
+                cur = (start_at + fmask) & ~fmask;
+            }
         }
 
-        uint64_t cur = astart + *off_cursor;
         int stop_early = 0;
-        while (cur <= v.end && (v.end - cur) >= folio_size &&
+        int vma_has_iov = 0; /* Never coalesce across distinct VMA boundaries (BUG-ebpf-7a). */
+        while (cur < v.end && (v.end - cur) >= folio_size &&
                queued <= budget_bytes - folio_size &&
                scanned < NVFOLIOD_MAX_DEMOTE_SCAN_FOLIOS) {
             scanned++;
@@ -479,7 +623,7 @@ size_t nvfoliod_plan_demote_iovs(const nvfoliod_vma_table_t *tbl,
                 cur += folio_size;
                 continue;
             }
-            int can_coalesce = (ni > 0 &&
+            int can_coalesce = (vma_has_iov &&
                                 (uint64_t)(uintptr_t)out_iovs[ni - 1].iov_base +
                                     out_iovs[ni - 1].iov_len == cur &&
                                 out_iovs[ni - 1].iov_len + folio_size <= MAX_IOV_BYTES);
@@ -493,6 +637,7 @@ size_t nvfoliod_plan_demote_iovs(const nvfoliod_vma_table_t *tbl,
                 out_iovs[ni].iov_base = (void *)(uintptr_t)cur;
                 out_iovs[ni].iov_len = folio_size;
                 ni++;
+                vma_has_iov = 1;
             }
             queued += folio_size;
             cur += folio_size;
@@ -502,11 +647,16 @@ size_t nvfoliod_plan_demote_iovs(const nvfoliod_vma_table_t *tbl,
         }
 
         if (cur >= v.end || (v.end - cur) < folio_size) {
-            *vma_cursor = (*vma_cursor + 1u) % tbl->count;
-            *off_cursor = 0;
+            idx++;
+            if (idx >= tbl->count) {
+                idx = 0;
+                *next_vaddr_cursor = 0; /* Wrapped past highest VMA end */
+            } else {
+                *next_vaddr_cursor = tbl->vmas[idx].start;
+            }
             if (stop_early) break;
         } else {
-            *off_cursor = cur - astart;
+            *next_vaddr_cursor = cur;
             break;
         }
     }
@@ -599,10 +749,19 @@ int nvfoliod_resolve_cgroup_psi_path(const char *cgroup_text, char *out_path, si
             size_t rlen = eol ? (size_t)(eol - rel) : strlen(rel);
             while (rlen > 0 && (rel[rlen - 1] == '\r' || rel[rlen - 1] == '\n')) rlen--;
             if (rlen == 0 || rel[0] != '/') return -EINVAL;
-            /* Reject any path traversal component. */
-            for (size_t i = 0; i + 1 < rlen; i++) {
-                if (rel[i] == '.' && rel[i + 1] == '.') return -EINVAL;
+            /* Reject any path traversal segment (".."), while allowing benign cgroup
+             * names containing ".." inside a filename (e.g. "ci-job-v1..v2.scope"). */
+            size_t i = 0;
+            while (i < rlen) {
+                while (i < rlen && rel[i] == '/') i++;
+                size_t seg_start = i;
+                while (i < rlen && rel[i] != '/') i++;
+                size_t seg_len = i - seg_start;
+                if (seg_len == 2u && rel[seg_start] == '.' && rel[seg_start + 1u] == '.') {
+                    return -EINVAL;
+                }
             }
+            while (rlen > 0 && rel[rlen - 1u] == '/') rlen--;
             int w = snprintf(out_path, out_cap, "/sys/fs/cgroup%.*s/memory.pressure",
                              (int)rlen, rel);
             if (w < 0 || (size_t)w >= out_cap) return -ENAMETOOLONG;
@@ -628,7 +787,7 @@ static int read_small_file_nofollow(const char *path, char *buf, size_t cap) {
     return 0;
 }
 
-/* --- Recent-prefetch tracker (dual seq + monotonic TTL, strict intra-folio separation) --- */
+/* --- Recent-prefetch tracker (per-TID seq + monotonic TTL, strict intra-folio separation) --- */
 
 static inline uint32_t pf_set_idx(uint64_t vaddr, uint32_t shift) {
     uint64_t x = vaddr >> shift;
@@ -638,13 +797,83 @@ static inline uint32_t pf_set_idx(uint64_t vaddr, uint32_t shift) {
     return (uint32_t)(x & (NVFOLIOD_PF_SETS - 1u));
 }
 
-static inline int pf_slot_expired(const nvfoliod_pf_slot_t *sl,
-                                  uint32_t cur_seq,
+static inline uint32_t pf_tid_set_idx(uint32_t tid) {
+    uint32_t x = tid * 2654435761u;
+    x ^= x >> 16;
+    return x & (NVFOLIOD_PF_TID_SETS - 1u);
+}
+
+static inline const nvfoliod_pf_tid_slot_t *pf_tid_lookup_const(const nvfoliod_pf_tracker_t *tr,
+                                                                uint32_t tid) {
+    uint32_t s = pf_tid_set_idx(tid);
+    for (uint32_t w = 0; w < NVFOLIOD_PF_TID_WAYS; w++) {
+        const nvfoliod_pf_tid_slot_t *ts = &tr->tids[s][w];
+        if (ts->valid && ts->tid == tid) return ts;
+    }
+    return NULL;
+}
+
+static inline nvfoliod_pf_tid_slot_t *pf_tid_get_or_alloc(nvfoliod_pf_tracker_t *tr,
+                                                          uint32_t tid,
+                                                          uint64_t cur_ns) {
+    uint32_t s = pf_tid_set_idx(tid);
+    uint32_t victim = 0;
+    uint64_t oldest_ns = UINT64_MAX;
+    for (uint32_t w = 0; w < NVFOLIOD_PF_TID_WAYS; w++) {
+        nvfoliod_pf_tid_slot_t *ts = &tr->tids[s][w];
+        if (ts->valid && ts->tid == tid) {
+            ts->last_seen_ns = cur_ns;
+            return ts;
+        }
+        if (!ts->valid) {
+            victim = w;
+            oldest_ns = 0;
+            break;
+        }
+        if (ts->last_seen_ns < oldest_ns) {
+            oldest_ns = ts->last_seen_ns;
+            victim = w;
+        }
+    }
+    nvfoliod_pf_tid_slot_t *slot = &tr->tids[s][victim];
+    slot->tid = tid;
+    slot->seq = 0;
+    slot->last_seen_ns = cur_ns;
+    slot->valid = 1;
+    return slot;
+}
+
+uint32_t nvfoliod_pf_tid_advance(nvfoliod_pf_tracker_t *tr,
+                              uint32_t tid,
+                              uint64_t cur_ns) {
+    if (!tr) return 0;
+    tr->seq++;
+    nvfoliod_pf_tid_slot_t *ts = pf_tid_get_or_alloc(tr, tid, cur_ns);
+    ts->seq++;
+    ts->last_seen_ns = cur_ns;
+    return ts->seq;
+}
+
+static inline int pf_slot_expired(const nvfoliod_pf_tracker_t *tr,
+                                  const nvfoliod_pf_slot_t *sl,
                                   uint64_t cur_ns,
                                   uint64_t ttl_ns) {
-    if ((uint32_t)(cur_seq - sl->seq) > NVFOLIOD_PF_TTL_SEQS) return 1;
     if (ttl_ns > 0 && cur_ns >= sl->issued_ns && (cur_ns - sl->issued_ns) > ttl_ns) return 1;
-    return 0;
+    const nvfoliod_pf_tid_slot_t *ts = pf_tid_lookup_const(tr, sl->tid);
+    if (ts) {
+        if ((uint32_t)(ts->seq - sl->seq) > NVFOLIOD_PF_TTL_SEQS) return 1;
+        return 0;
+    }
+    /* If sl->tid was evicted from the 512-entry TID table (>512 concurrent threads),
+     * rely on monotonic ttl_ns (or expire immediately if ttl_ns == 0). */
+    return (ttl_ns == 0) ? 1 : 0;
+}
+
+static inline uint32_t pf_slot_seq_age(const nvfoliod_pf_tracker_t *tr,
+                                       const nvfoliod_pf_slot_t *sl) {
+    const nvfoliod_pf_tid_slot_t *ts = pf_tid_lookup_const(tr, sl->tid);
+    if (!ts) return NVFOLIOD_PF_TTL_SEQS + 1u;
+    return (uint32_t)(ts->seq - sl->seq);
 }
 
 static inline void pf_account_wasted_if_spec(const nvfoliod_pf_slot_t *sl,
@@ -668,7 +897,7 @@ int nvfoliod_pf_lookup_hit(nvfoliod_pf_tracker_t *tr,
     for (uint32_t w = 0; w < NVFOLIOD_PF_WAYS; w++) {
         nvfoliod_pf_slot_t *sl = &tr->tab[s][w];
         if (!sl->valid || sl->vaddr != vaddr) continue;
-        if (pf_slot_expired(sl, tr->seq, cur_ns, ttl_ns)) {
+        if (pf_slot_expired(tr, sl, cur_ns, ttl_ns)) {
             pf_account_wasted_if_spec(sl, stats, pred);
             sl->valid = 0;
             continue;
@@ -695,7 +924,7 @@ int nvfoliod_pf_is_recent(const nvfoliod_pf_tracker_t *tr,
     for (uint32_t w = 0; w < NVFOLIOD_PF_WAYS; w++) {
         const nvfoliod_pf_slot_t *sl = &tr->tab[s][w];
         if (sl->valid && sl->vaddr == vaddr &&
-            !pf_slot_expired(sl, tr->seq, cur_ns, ttl_ns)) {
+            !pf_slot_expired(tr, sl, cur_ns, ttl_ns)) {
             return 1;
         }
     }
@@ -717,10 +946,14 @@ void nvfoliod_pf_record_issued(nvfoliod_pf_tracker_t *tr,
         else stats->prefetch_folios_issued++;
     }
 
+    nvfoliod_pf_tid_slot_t *tentry = pf_tid_get_or_alloc(tr, tid, cur_ns);
+    uint32_t tid_seq = tentry->seq;
+
     uint32_t s = pf_set_idx(vaddr, folio_shift);
     uint32_t victim = 0;
-    uint32_t oldest_age = 0;
-    int found_expired = 0;
+    int best_exp = -1;
+    uint64_t best_age_ns = 0;
+    uint32_t best_seq_age = 0;
 
     for (uint32_t w = 0; w < NVFOLIOD_PF_WAYS; w++) {
         nvfoliod_pf_slot_t *sl = &tr->tab[s][w];
@@ -729,20 +962,21 @@ void nvfoliod_pf_record_issued(nvfoliod_pf_tracker_t *tr,
             goto place;
         }
         if (sl->vaddr == vaddr) {
-            if (pf_slot_expired(sl, tr->seq, cur_ns, ttl_ns)) {
-                pf_account_wasted_if_spec(sl, stats, pred);
-            }
+            /* Always account a displaced active unhit speculative slot so
+             * prefetch_hits + prefetch_wasted + active_unhit_spec == prefetch_folios_issued. */
+            pf_account_wasted_if_spec(sl, stats, pred);
             victim = w;
             goto place;
         }
-        int exp = pf_slot_expired(sl, tr->seq, cur_ns, ttl_ns);
-        uint32_t age = (uint32_t)(tr->seq - sl->seq);
-        if (exp && !found_expired) {
-            found_expired = 1;
-            oldest_age = age;
-            victim = w;
-        } else if (exp == found_expired && age >= oldest_age) {
-            oldest_age = age;
+        int exp = pf_slot_expired(tr, sl, cur_ns, ttl_ns);
+        uint64_t age_ns = (cur_ns >= sl->issued_ns) ? (cur_ns - sl->issued_ns) : 0ULL;
+        uint32_t seq_age = pf_slot_seq_age(tr, sl);
+        if (best_exp < 0 || exp > best_exp ||
+            (exp == best_exp && (age_ns > best_age_ns ||
+                                 (age_ns == best_age_ns && seq_age > best_seq_age)))) {
+            best_exp = exp;
+            best_age_ns = age_ns;
+            best_seq_age = seq_age;
             victim = w;
         }
     }
@@ -755,7 +989,7 @@ place:
     tr->tab[s][victim].vaddr = vaddr;
     tr->tab[s][victim].issued_ns = cur_ns;
     tr->tab[s][victim].tid = tid;
-    tr->tab[s][victim].seq = tr->seq;
+    tr->tab[s][victim].seq = tid_seq;
     tr->tab[s][victim].valid = 1;
     tr->tab[s][victim].hit = 0;
     tr->tab[s][victim].is_intra = is_intra ? 1u : 0u;
@@ -773,7 +1007,7 @@ void nvfoliod_pf_expire_step(nvfoliod_pf_tracker_t *tr,
         tr->sweep_cursor++;
         for (uint32_t w = 0; w < NVFOLIOD_PF_WAYS; w++) {
             nvfoliod_pf_slot_t *sl = &tr->tab[s][w];
-            if (sl->valid && pf_slot_expired(sl, tr->seq, cur_ns, ttl_ns)) {
+            if (sl->valid && pf_slot_expired(tr, sl, cur_ns, ttl_ns)) {
                 pf_account_wasted_if_spec(sl, stats, pred);
                 sl->valid = 0;
             }
@@ -791,7 +1025,7 @@ void nvfoliod_pf_expire_idle(nvfoliod_pf_tracker_t *tr,
     for (uint32_t s = 0; s < NVFOLIOD_PF_SETS; s++) {
         for (uint32_t w = 0; w < NVFOLIOD_PF_WAYS; w++) {
             nvfoliod_pf_slot_t *sl = &tr->tab[s][w];
-            if (sl->valid && pf_slot_expired(sl, tr->seq, cur_ns, ttl_ns)) {
+            if (sl->valid && pf_slot_expired(tr, sl, cur_ns, ttl_ns)) {
                 pf_account_wasted_if_spec(sl, stats, pred);
                 sl->valid = 0;
             }
@@ -805,6 +1039,7 @@ typedef struct {
     pid_t pid;
     int pidfd;
     int alive;
+    uint64_t target_id;
     uint64_t start_ticks;
     predictor_t *pred;
     nvfoliod_vma_table_t vmas;
@@ -816,8 +1051,7 @@ typedef struct {
     uint8_t logged_psi_fallback;
 
     nvfoliod_pf_tracker_t pf;
-    size_t demote_vma_cursor;
-    uint64_t demote_off_cursor;
+    uint64_t demote_next_vaddr;
 } target_proc_t;
 
 typedef struct {
@@ -825,6 +1059,7 @@ typedef struct {
     size_t folio_size;
     target_proc_t targets[NVFOLIOD_MAX_TARGET_PIDS];
     size_t num_targets;
+    uint64_t next_target_id;
     nvfoliod_stats_t stats;
     int target_map_fd;
     size_t demote_rr_cursor;
@@ -846,6 +1081,12 @@ static int refresh_vmas(daemon_ctx_t *ctx,
                         int force,
                         int *out_changed) {
     if (out_changed) *out_changed = 0;
+    /* Always check pidfd liveness BEFORE -EAGAIN miss backoff so exited targets
+     * are reaped immediately instead of staying alive across recycled-PID faults. */
+    if (!tp || tp->pidfd < 0 || poll_pidfd_dead(tp->pidfd)) {
+        if (tp) nvfoliod_vma_table_free(&tp->vmas);
+        return -ESRCH;
+    }
     if (!force && tp->last_miss_refresh_ns != 0 &&
         ts_ns >= tp->last_miss_refresh_ns &&
         (ts_ns - tp->last_miss_refresh_ns) < NVFOLIOD_VMA_MISS_MIN_NS) {
@@ -861,7 +1102,7 @@ static int refresh_vmas(daemon_ctx_t *ctx,
     }
 
     char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/maps", (int)tp->pid);
+    snprintf(path, sizeof(path), "/proc/%d/smaps", (int)tp->pid);
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -errno;
     FILE *fp = fdopen(fd, "r");
@@ -873,7 +1114,7 @@ static int refresh_vmas(daemon_ctx_t *ctx,
 
     nvfoliod_vma_table_t fresh;
     memset(&fresh, 0, sizeof(fresh));
-    int rc = nvfoliod_parse_maps_fp(fp, &fresh);
+    int rc = nvfoliod_parse_smaps_fp(fp, &fresh);
     fclose(fp);
     if (rc != 0) {
         nvfoliod_vma_table_free(&fresh);
@@ -885,8 +1126,7 @@ static int refresh_vmas(daemon_ctx_t *ctx,
         return -ESRCH;
     }
 
-    vma_commit_update(&tp->vmas, &fresh, &tp->demote_vma_cursor, &tp->demote_off_cursor,
-                      out_changed);
+    vma_commit_update(&tp->vmas, &fresh, out_changed);
     tp->last_vma_refresh_ns = ts_ns;
 
     if (tp->vmas.truncated) {
@@ -901,9 +1141,10 @@ static int refresh_vmas(daemon_ctx_t *ctx,
     return 0;
 }
 
-static target_proc_t *find_target(daemon_ctx_t *ctx, pid_t pid) {
+static target_proc_t *find_target_by_id(daemon_ctx_t *ctx, uint64_t target_id) {
+    if (target_id == 0) return NULL;
     for (size_t i = 0; i < ctx->num_targets; i++) {
-        if (ctx->targets[i].alive && ctx->targets[i].pid == pid) {
+        if (ctx->targets[i].alive && ctx->targets[i].target_id == target_id) {
             return &ctx->targets[i];
         }
     }
@@ -913,9 +1154,10 @@ static target_proc_t *find_target(daemon_ctx_t *ctx, pid_t pid) {
 static void retire_target(daemon_ctx_t *ctx, target_proc_t *tp) {
     if (!tp->alive) return;
     tp->alive = 0;
-    uint32_t key = (uint32_t)tp->pid;
-    if (ctx->target_map_fd >= 0) {
-        (void)bpf_map_delete_elem(ctx->target_map_fd, &key);
+    /* Delete task-storage entry BEFORE closing pidfd (task storage keys on open pidfd). */
+    if (ctx->target_map_fd >= 0 && tp->pidfd >= 0) {
+        int key_pidfd = tp->pidfd;
+        (void)bpf_map_delete_elem(ctx->target_map_fd, &key_pidfd);
     }
     if (tp->pidfd >= 0) {
         close(tp->pidfd);
@@ -926,15 +1168,35 @@ static void retire_target(daemon_ctx_t *ctx, target_proc_t *tp) {
     nvfoliod_vma_table_free(&tp->vmas);
 }
 
+static int range_within_bounds(uint64_t addr, size_t len, uint64_t lo, uint64_t hi) {
+    if (len == 0 || lo >= hi) return 0;
+    if (addr < lo || addr > UINT64_MAX - (uint64_t)len) return 0;
+    return (addr + (uint64_t)len <= hi) ? 1 : 0;
+}
+
 static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
     daemon_ctx_t *ctx = (daemon_ctx_t *)vctx;
     if (size < sizeof(struct nvfoliod_swap_evt)) return 0;
 
     const struct nvfoliod_swap_evt *evt = (const struct nvfoliod_swap_evt *)data;
+    target_proc_t *tp = find_target_by_id(ctx, evt->target_id);
+    if (!tp) return 0;
+    if (poll_pidfd_dead(tp->pidfd)) {
+        retire_target(ctx, tp);
+        return 0;
+    }
     ctx->stats.events_received++;
 
-    target_proc_t *tp = find_target(ctx, (pid_t)evt->pid);
-    if (!tp) return 0;
+    if (evt->vma_start > evt->vma_end) {
+        ctx->stats.events_ignored_vma++;
+        return 0;
+    }
+    int has_bpf_vma = (evt->vma_start < evt->vma_end);
+    if (has_bpf_vma &&
+        !range_within_bounds(evt->folio_vaddr, ctx->folio_size, evt->vma_start, evt->vma_end)) {
+        ctx->stats.events_ignored_vma++;
+        return 0;
+    }
 
     uint64_t ts = now_ns();
     int vma_stale = (tp->last_vma_refresh_ns == 0 ||
@@ -952,7 +1214,11 @@ static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
             return 0;
         }
     }
-    if (!nvfoliod_vma_allows_range(&tp->vmas, evt->folio_vaddr, ctx->folio_size)) {
+    /* Detect VMA layout drift (split/shrink/remap inside 1s TTL) or VMA miss immediately. */
+    int bounds_drifted = (has_bpf_vma &&
+                          !vma_table_has_exact_bounds(&tp->vmas, evt->vma_start, evt->vma_end));
+    if (!nvfoliod_vma_allows_range(&tp->vmas, evt->folio_vaddr, ctx->folio_size) ||
+        bounds_drifted) {
         if (!vma_stale) {
             int vrc = refresh_vmas(ctx, tp, ts, 0, NULL);
             if (vrc == -ESRCH) {
@@ -966,7 +1232,7 @@ static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
         }
     }
 
-    tp->pf.seq++;
+    (void)nvfoliod_pf_tid_advance(&tp->pf, evt->tid, ts);
     nvfoliod_pf_expire_step(&tp->pf, ts, NVFOLIOD_PF_TTL_NS, &ctx->stats, tp->pred);
 
     int is_write = (evt->fault_flags & 1u) != 0; /* FAULT_FLAG_WRITE = 1 */
@@ -1002,6 +1268,12 @@ static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
         if (nvfoliod_pf_is_recent(&tp->pf, ctx->cfg->folio_shift, vaddr, ts, NVFOLIOD_PF_TTL_NS)) {
             continue;
         }
+        /* Intersect with BOTH kernel-reported faulting VMA bounds (closing 1s TTL
+         * remap window) AND refreshed smaps VMA allowlist. */
+        if (has_bpf_vma &&
+            !range_within_bounds(vaddr, ctx->folio_size, evt->vma_start, evt->vma_end)) {
+            continue;
+        }
         if (!nvfoliod_vma_allows_range(&tp->vmas, vaddr, ctx->folio_size)) continue;
         cand_addrs[n_cands++] = vaddr;
         n_spec++;
@@ -1023,6 +1295,9 @@ static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
                                              iovs, PF_MAX_BATCH + 2u);
     if (n_iovs == 0) return 0;
 
+    size_t total_iov_bytes = 0;
+    for (size_t k = 0; k < n_iovs; k++) total_iov_bytes += iovs[k].iov_len;
+
     ssize_t rc = sys_process_madvise(tp->pidfd, iovs, n_iovs, MADV_WILLNEED, 0);
     ctx->stats.prefetch_syscalls++;
     if (rc < 0) {
@@ -1030,7 +1305,7 @@ static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
         if (err == ESRCH || poll_pidfd_dead(tp->pidfd)) {
             retire_target(ctx, tp);
         } else if (err == ENOMEM) {
-            /* Benign concurrent VMA unmap/remap: refresh maps cleanly. */
+            /* Benign concurrent VMA unmap/remap: refresh smaps cleanly. */
             if (refresh_vmas(ctx, tp, ts, 1, NULL) == -ESRCH) retire_target(ctx, tp);
         } else {
             ctx->stats.prefetch_syscall_errors++;
@@ -1039,9 +1314,11 @@ static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
                 retire_target(ctx, tp);
             }
         }
-    } else if (rc > 0) {
+    } else {
+        size_t adv_total = (size_t)rc;
+        if (adv_total > total_iov_bytes) adv_total = total_iov_bytes;
         /* Record ONLY folios covered by the actual rc bytes advised (no phantom hits/waste). */
-        size_t rem = (size_t)rc;
+        size_t rem = adv_total;
         for (size_t k = 0; k < n_iovs && rem >= ctx->folio_size; k++) {
             size_t adv = iovs[k].iov_len < rem ? iovs[k].iov_len : rem;
             uint64_t base = (uint64_t)(uintptr_t)iovs[k].iov_base;
@@ -1052,6 +1329,12 @@ static int on_ringbuf_sample(void *vctx, void *data, size_t size) {
                                        ts, NVFOLIOD_PF_TTL_NS, is_intra, &ctx->stats, tp->pred);
             }
             rem -= adv;
+        }
+        /* Partial return (0 <= rc < total_iov_bytes) signals a VMA hole/remap: refresh immediately. */
+        if ((size_t)rc < total_iov_bytes) {
+            if (refresh_vmas(ctx, tp, ts, 1, NULL) == -ESRCH) {
+                retire_target(ctx, tp);
+            }
         }
     }
     return 0;
@@ -1142,16 +1425,14 @@ static uint64_t maybe_demote_cold(daemon_ctx_t *ctx,
         }
     }
 
-    /* Always refresh /proc/<pid>/maps before demoting so remapped file/GPU VMAs are never advised. */
+    /* Always refresh /proc/<pid>/smaps before demoting so remapped file/GPU/uffd/mlock
+     * VMAs are never advised. Monotonic demote_next_vaddr survives VMA churn cleanly. */
     int vrc = refresh_vmas(ctx, tp, cur_ns, 1, NULL);
     if (vrc == -ESRCH) {
         retire_target(ctx, tp);
         return 0;
     }
     if (vrc != 0 || tp->vmas.count == 0) {
-        /* Fail closed if maps refresh failed or no eligible anon VMAs remain.
-         * When refresh_vmas succeeded after a layout change, tp->vmas is already fresh
-         * and cursors reset to (0, 0), so proceed cleanly without VMA-churn starvation. */
         return 0;
     }
 
@@ -1163,7 +1444,7 @@ static uint64_t maybe_demote_cold(daemon_ctx_t *ctx,
     struct iovec iovs[32];
     uint64_t queued = 0;
     size_t ni = nvfoliod_plan_demote_iovs(&tp->vmas, ctx->folio_size, target_budget,
-                                       &tp->demote_vma_cursor, &tp->demote_off_cursor,
+                                       &tp->demote_next_vaddr,
                                        demote_should_skip_recent, &sctx,
                                        iovs, 32u, &queued);
     if (ni == 0 || queued == 0) return 0;
@@ -1171,16 +1452,24 @@ static uint64_t maybe_demote_cold(daemon_ctx_t *ctx,
     int advice = ctx->cfg->demote_use_pageout ? MADV_PAGEOUT : MADV_COLD;
     ssize_t rc = sys_process_madvise(tp->pidfd, iovs, ni, advice, 0);
     if (rc > 0) {
-        ctx->stats.demote_advised_bytes += (uint64_t)rc;
-    } else if (rc < 0) {
-        int err = errno;
-        if (err == ESRCH || poll_pidfd_dead(tp->pidfd)) {
-            retire_target(ctx, tp);
-        } else if (err == ENOMEM || err == EINVAL || err == EFAULT) {
+        uint64_t advised = (uint64_t)rc;
+        ctx->stats.demote_advised_bytes += advised;
+        if (advised < queued) {
             if (refresh_vmas(ctx, tp, now_ns(), 1, NULL) == -ESRCH) retire_target(ctx, tp);
         }
+        return advised;
     }
-    return queued;
+    if (rc == 0) {
+        if (refresh_vmas(ctx, tp, now_ns(), 1, NULL) == -ESRCH) retire_target(ctx, tp);
+        return 0;
+    }
+    int err = errno;
+    if (err == ESRCH || poll_pidfd_dead(tp->pidfd)) {
+        retire_target(ctx, tp);
+    } else if (err == ENOMEM || err == EINVAL || err == EFAULT) {
+        if (refresh_vmas(ctx, tp, now_ns(), 1, NULL) == -ESRCH) retire_target(ctx, tp);
+    }
+    return 0;
 }
 
 static void run_demote_housekeeping_tick(daemon_ctx_t *ctx,
@@ -1359,7 +1648,7 @@ int nvfoliod_run(const nvfoliod_config_t *cfg, nvfoliod_stats_t *out_stats) {
 
     int cfg_fd = bpf_object__find_map_fd_by_name(obj, "cfg_map");
     int ev_fd = bpf_object__find_map_fd_by_name(obj, "events");
-    ctx->target_map_fd = bpf_object__find_map_fd_by_name(obj, "target_pids");
+    ctx->target_map_fd = bpf_object__find_map_fd_by_name(obj, "target_tasks");
     stats_fd = bpf_object__find_map_fd_by_name(obj, "stats_map");
     struct bpf_program *prog = bpf_object__find_program_by_name(obj, "nvfoliod_do_swap_page");
     if (cfg_fd < 0 || ev_fd < 0 || ctx->target_map_fd < 0 || !prog) {
@@ -1399,6 +1688,7 @@ int nvfoliod_run(const nvfoliod_config_t *cfg, nvfoliod_stats_t *out_stats) {
         tp->pid = pid;
         tp->pidfd = pfd;
         tp->start_ticks = ticks;
+        tp->target_id = ++ctx->next_target_id;
         tp->alive = 1;
         tp->pred = predictor_create(PRED_POLICY_HYBRID_H4, num_pages,
                                     cfg->max_prefetch_depth,
@@ -1417,7 +1707,7 @@ int nvfoliod_run(const nvfoliod_config_t *cfg, nvfoliod_stats_t *out_stats) {
             goto cleanup;
         }
         refresh_target_psi_path(tp, ts, cfg->demote_cold_mb > 0);
-        /* Re-verify (pid, start_ticks) + pidfd liveness before exposing pid to BPF. */
+        /* Re-verify (pid, start_ticks) + pidfd liveness before exposing task to BPF. */
         if (!target_identity_valid(tp)) {
             retire_target(ctx, tp);
             rc = -ESRCH;
@@ -1425,9 +1715,10 @@ int nvfoliod_run(const nvfoliod_config_t *cfg, nvfoliod_stats_t *out_stats) {
         }
         ctx->num_targets++;
 
-        uint32_t k = (uint32_t)pid;
-        uint8_t one = 1;
-        if (bpf_map_update_elem(ctx->target_map_fd, &k, &one, 0) != 0) {
+        /* Key BPF_MAP_TYPE_TASK_STORAGE directly on the open pidfd (thread-group leader). */
+        int key_pidfd = tp->pidfd;
+        uint64_t val_id = tp->target_id;
+        if (bpf_map_update_elem(ctx->target_map_fd, &key_pidfd, &val_id, 0) != 0) {
             rc = -errno;
             goto cleanup;
         }

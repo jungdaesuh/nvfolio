@@ -194,6 +194,16 @@ static void test_boundary_and_large_subpages(void) {
     vaes_hash_4k_scalar_keyed(NULL, &k, &z);
     CHECK(z.lo == 0 && z.hi == 0, "vaes_hash_4k_scalar_keyed(NULL) did not zero *out");
 
+    /* BUG-subsys-6: vaes_digest_64k(NULL, &d64) MUST deterministically zero *out (matching vaes_hash_4k). */
+    vaes_folio64k_digest_t d64;
+    memset(&d64, 0xAA, sizeof(d64));
+    vaes_digest_64k(NULL, &d64);
+    for (size_t s = 0; s < VAES_64K_SUBPAGES; s++) {
+        CHECK(d64.sub[s].lo == 0 && d64.sub[s].hi == 0,
+              "vaes_digest_64k(NULL) did not zero sub[%zu]", s);
+    }
+    vaes_digest_64k(NULL, NULL);
+
     CHECK(vaes_digest_folio(buf, 64, d) == 0, "64-subpage digest failed");
     buf[63 * 4096 + 7] ^= 0x40;
     uint64_t m64 = vaes_diff_folio(buf, 64, d, NULL);

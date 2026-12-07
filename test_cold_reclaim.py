@@ -12,6 +12,7 @@ import math
 import multiprocessing
 import os
 import random
+import re
 import subprocess
 import tempfile
 import time
@@ -749,11 +750,14 @@ class ColdReclaimTests(unittest.TestCase):
                 capture_output=True, text=True, env=env_rb, check=True,
             )
             self.assertIn("Step 0: Pre-flight Validation", p_rb.stdout)
-            self.assertIn("Step 2: Clean Up Leftover Apply Staging Swapfile", p_rb.stdout)
+            idx_rb_zram = p_rb.stdout.find("Step 2: State-Driven NVMe Partition / zram0 Restoration")
+            idx_rb_stage = p_rb.stdout.find("Step 3: Clean Up Leftover Apply Staging Swapfile")
+            self.assertGreater(idx_rb_zram, -1, "rollback dry-run missing Step 2 zram0 restoration")
+            self.assertGreater(idx_rb_stage, idx_rb_zram, "zram0 restoration must precede apply stage swap cleanup")
             self.assertIn("try-restart earlyoom.service", p_rb.stdout)
             idx_rb_swapoff = p_rb.stdout.find("[DRY-RUN] swapoff -- /dev/nvme9n1p2")
             idx_rb_wipefs = p_rb.stdout.find("[DRY-RUN] wipefs -a /dev/disk/by-partuuid/")
-            self.assertGreater(idx_rb_swapoff, -1, "rollback dry-run Step 3 must preview swapoff before wipefs")
+            self.assertGreater(idx_rb_swapoff, -1, "rollback dry-run Step 2 must preview swapoff before wipefs")
             self.assertGreater(idx_rb_wipefs, idx_rb_swapoff, "wipefs must appear after swapoff in rollback dry-run")
 
             # 2) Verify is_swap_active, other_swap_free_kib, swap_used_kib, mem_available_kib, and read_host_psi_avg10.
@@ -1996,6 +2000,635 @@ class ColdReclaimTests(unittest.TestCase):
             "leaf_symlink", "corrupt_meminfo", "eagain",
         }
         self.assertEqual(required_events - events_hit, set(), f"unexercised hostile events: {required_events - events_hit}")
+
+    # --- Phase 1.5 (C2, M19a-d) targeted regressions ---
+
+    def test_p15_cold_reclaim_task_comm_len_15_and_globs(self) -> None:
+        """M19d (BUG-ops-5): >15-byte --protect entries truncate to Linux TASK_COMM_LEN-1 (15 bytes) and globs match."""
+        # Non-glob entries > 15 bytes truncate cleanly to match kernel /proc/<pid>/comm.
+        prot = cr.resolve_protected_comms(["my_compute_binary,bench_memtier_v2", "sim_?", "worker_[0-9]", "very_long_compute_worker_*"])
+        self.assertIn("my_compute_bina", prot)
+        self.assertIn("bench_memtier_v", prot)
+        self.assertIn("sim_?", prot)
+        self.assertIn("worker_[0-9]", prot)
+        self.assertIn("very_long_compu", prot)
+
+        # Multi-byte UTF-8 truncation at 15-byte boundary matches _read_nofollow(errors="replace").
+        utf8_name = "αβγδεζηθ"  # 16 UTF-8 bytes
+        expected_kernel_comm = utf8_name.encode("utf-8")[:15].decode("utf-8", errors="replace")
+        prot_utf8 = cr.resolve_protected_comms([utf8_name])
+        self.assertIn(expected_kernel_comm, prot_utf8)
+        self.assertTrue(cr._is_protected(expected_kernel_comm, prot_utf8))
+
+        # Build plan with 15-byte truncated comms + globs + non-matching sibling.
+        scopes = [
+            _make_scope("tmux-spawn-mcb.scope", anon_mib=400, comms=("my_compute_bina",)),
+            _make_scope("tmux-spawn-bmv2.scope", anon_mib=400, comms=("bench_memtier_v",)),
+            _make_scope("tmux-spawn-simq.scope", anon_mib=400, comms=("sim_7",)),
+            _make_scope("tmux-spawn-wcls.scope", anon_mib=400, comms=("worker_3",)),
+            _make_scope("tmux-spawn-longg.scope", anon_mib=400, comms=("very_long_compu",)),
+            _make_scope("tmux-spawn-cold.scope", anon_mib=400, comms=("sim_12", "worker_x", "zsh")),
+        ]
+        plan, _ = cr.build_reclaim_plan(scopes, _snap(20.0), protected_comms=prot)
+        self.assertEqual([it.scope.name for it in plan], ["tmux-spawn-cold.scope"])
+
+        # Direct API callers passing raw >15-byte names without resolve_protected_comms also get protection.
+        plan_direct, _ = cr.build_reclaim_plan(
+            [_make_scope("tmux-spawn-mcb.scope", anon_mib=400, comms=("my_compute_bina",))],
+            _snap(20.0),
+            protected_comms={"my_compute_binary"},
+        )
+        self.assertEqual(plan_direct, [])
+
+        # Short exact name does NOT falsely prefix-match a longer unrelated comm.
+        self.assertFalse(cr._is_protected("short_other", frozenset({"short"})))
+
+    def test_p15_discover_non_enoent_errors_not_swallowed_with_valid_sibling(self) -> None:
+        """M19d (BUG-arch-5a): ELOOP/ENOTDIR/EACCES on a sibling scope raises DiscoveryError even when another scope succeeds."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc = root / "proc"
+            proc.mkdir()
+
+            # 1) Pass-1 symlinked scope alongside a healthy sibling -> DiscoveryError(ELOOP).
+            app_sym = root / "app_sym.slice"
+            app_sym.mkdir()
+            _populate_scope(app_sym / "tmux-spawn-good.scope", mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+            decoy_dir = root / "decoy_scope"
+            _populate_scope(decoy_dir, mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+            os.symlink(decoy_dir, app_sym / "tmux-spawn-evil.scope")
+            with self.assertRaises(cr.DiscoveryError) as cm_eloop:
+                cr.discover_tmux_scopes(app_sym, sample_sec=0.01, proc_root=proc)
+            self.assertEqual(cm_eloop.exception.errno, errno.ELOOP)
+
+            # 2) Pass-1 regular file named tmux-spawn-*.scope alongside healthy sibling -> DiscoveryError(ENOTDIR).
+            app_nd = root / "app_notdir.slice"
+            app_nd.mkdir()
+            _populate_scope(app_nd / "tmux-spawn-good.scope", mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+            (app_nd / "tmux-spawn-notdir.scope").write_text("not a dir\n")
+            with self.assertRaises(cr.DiscoveryError) as cm_nd:
+                cr.discover_tmux_scopes(app_nd, sample_sec=0.01, proc_root=proc)
+            self.assertEqual(cm_nd.exception.errno, errno.ENOTDIR)
+
+            # 3) Pass-1 unreadable scope (chmod 000, non-root) alongside healthy sibling -> DiscoveryError(EACCES).
+            if os.geteuid() != 0:
+                app_acc = root / "app_eacces.slice"
+                app_acc.mkdir()
+                _populate_scope(app_acc / "tmux-spawn-good.scope", mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+                s_lock = app_acc / "tmux-spawn-locked.scope"
+                _populate_scope(s_lock, mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+                os.chmod(s_lock, 0o000)
+                try:
+                    with self.assertRaises(cr.DiscoveryError) as cm_acc:
+                        cr.discover_tmux_scopes(app_acc, sample_sec=0.01, proc_root=proc)
+                    self.assertEqual(cm_acc.exception.errno, errno.EACCES)
+                finally:
+                    os.chmod(s_lock, 0o700)
+
+            # 4) Pass-2 symlinked memory.current inside a real scope dir alongside healthy sibling -> DiscoveryError(ELOOP).
+            app_p2 = root / "app_p2sym.slice"
+            app_p2.mkdir()
+            _populate_scope(app_p2 / "tmux-spawn-good.scope", mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+            s_p2 = app_p2 / "tmux-spawn-p2sym.scope"
+            _populate_scope(s_p2, mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+            decoy_f = root / "decoy_mem"
+            decoy_f.write_text(f"{400 * cr.MIB}\n")
+            (s_p2 / "memory.current").unlink()
+            os.symlink(decoy_f, s_p2 / "memory.current")
+            with self.assertRaises(cr.DiscoveryError) as cm_p2:
+                cr.discover_tmux_scopes(app_p2, sample_sec=0.01, proc_root=proc)
+            self.assertEqual(cm_p2.exception.errno, errno.ELOOP)
+
+            # 5) Transient ENOENT (missing cpu.stat) alongside healthy sibling STILL skips cleanly.
+            app_enoent = root / "app_enoent.slice"
+            app_enoent.mkdir()
+            _populate_scope(app_enoent / "tmux-spawn-good.scope", mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+            s_gone = app_enoent / "tmux-spawn-closing.scope"
+            _populate_scope(s_gone, mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB)
+            (s_gone / "cpu.stat").unlink()
+            found = cr.discover_tmux_scopes(app_enoent, sample_sec=0.01, proc_root=proc)
+            self.assertEqual([s.name for s in found], ["tmux-spawn-good.scope"])
+
+    def test_p15_missing_psi_apply_warning_and_json_error_envelope(self) -> None:
+        """M19d (BUG-arch-5b & BUG-ops-6): --apply warns on stderr when PSI is missing; --json wraps ValueError/OSError."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Missing host PSI under --apply (both plain and --json): fail-closed plan==[] + stderr warning, clean JSON stdout.
+            sc_ok = _make_scope("tmux-spawn-1.scope", anon_mib=400, path=root / "s1", psi_some_avg10=0.0)
+            for extra in ([], ["--json"]):
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(cr, "read_mem_snapshot", return_value=_snap(20.0, psi=math.inf)),
+                    mock.patch.object(cr, "read_self_cgroup_path", return_value="/other"),
+                    mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_ok]),
+                    mock.patch("sys.stdout", out_buf),
+                    mock.patch("sys.stderr", err_buf),
+                ):
+                    rc = cr.main(["--apply", "--sample-sec", "0.01", *extra])
+                self.assertEqual(rc, 0)
+                self.assertIn("host memory PSI is unavailable", err_buf.getvalue())
+                self.assertIn("--allow-no-psi", err_buf.getvalue())
+                if "--json" in extra:
+                    payload = json.loads(out_buf.getvalue())
+                    self.assertEqual(payload["scopes_planned"], 0)
+                    self.assertIsNone(payload["before"]["psi_some_avg10"])
+
+            # 2) Valid host PSI but scope missing memory.pressure under --apply: fail-closed + stderr warning.
+            sc_nopsi = _make_scope("tmux-spawn-nopsi.scope", anon_mib=400, path=root / "s2", psi_some_avg10=math.inf)
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(cr, "read_mem_snapshot", return_value=_snap(20.0, psi=0.0)),
+                mock.patch.object(cr, "read_self_cgroup_path", return_value="/other"),
+                mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_nopsi]),
+                mock.patch("sys.stdout", out_buf),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                rc = cr.main(["--apply", "--json", "--sample-sec", "0.01"])
+            self.assertEqual(rc, 0)
+            self.assertIn("memory PSI unavailable for 1/1 scope(s)", err_buf.getvalue())
+            self.assertEqual(json.loads(out_buf.getvalue())["scopes_planned"], 0)
+
+            # 3) --json ValueError envelope (zero tracebacks, rc=2, valid JSON error object).
+            for bad_args in (
+                ["--dry-run", "--json", "--max-psi-avg10", "nan"],
+                ["--dry-run", "--json", "--min-swap-free-gib", "-1"],
+                ["--dry-run", "--json", "--max-reclaim-gib", "inf"],
+                ["--dry-run", "--json", "--chunk-mib", "128"],
+                ["--dry-run", "--json", "--chunk-mib", "0.0001"],
+            ):
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+                    rc = cr.main(bad_args)
+                self.assertEqual(rc, 2, f"expected exit 2 for {bad_args}")
+                data = json.loads(out_buf.getvalue())
+                self.assertEqual(data["mode"], "dry_run")
+                self.assertEqual(data["error_type"], "ValueError")
+                self.assertTrue(data["error"])
+                self.assertNotIn("Traceback", err_buf.getvalue())
+
+            # 4) --apply --json with symlinked or missing-parent --lock-file -> structured JSON OSError envelope, rc=2.
+            target = root / "real.lock"
+            target.write_text("")
+            sym_lock = root / "sym.lock"
+            os.symlink(target, sym_lock)
+            for lock_arg, want_errno in ((sym_lock, errno.ELOOP), (root / "no_such_dir" / "x.lock", errno.ENOENT)):
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(cr, "read_mem_snapshot", return_value=_snap(20.0)),
+                    mock.patch.object(cr, "read_self_cgroup_path", return_value="/other"),
+                    mock.patch.object(cr, "discover_tmux_scopes", return_value=[sc_ok]),
+                    mock.patch("sys.stdout", out_buf),
+                    mock.patch("sys.stderr", err_buf),
+                ):
+                    rc = cr.main(["--apply", "--json", "--sample-sec", "0.01", "--lock-file", str(lock_arg)])
+                self.assertEqual(rc, 2)
+                data = json.loads(out_buf.getvalue())
+                self.assertEqual(data["mode"], "apply")
+                self.assertEqual(data["errno"], want_errno)
+                self.assertTrue(data["error"])
+                self.assertNotIn("Traceback", err_buf.getvalue())
+
+    def _make_fake_root_swap_env(
+        self,
+        root: Path,
+        *,
+        partuuid: str = "ac8fa156-56b1-403c-9679-e14c02f2fac7",
+        root_free_gib: int = 110,
+        has_99_zram: bool = True,
+        has_zram_conf: bool = True,
+        has_zram0_sysfs: bool = True,
+        has_zram0_backing_dev: bool = True,
+        has_mthp_64k: bool = True,
+        orig_swapfile_gib: int = 32,
+        orig_swapfile_unit: bool = True,
+        zram0_used_gib: int = 20,
+        swapfile_used_gib: int = 28,
+        orig_zswap_comp: str = "lzo",
+        orig_zswap_zpool: str = "zsmalloc",
+    ) -> dict[str, object]:
+        """Build an isolated fake-root --execute sandbox for swap migration scripts (zero host mutations)."""
+        ops_dir = Path(__file__).resolve().parent / "ops" / "swap-migration"
+        fs = root / "fs"
+        bin_dir = root / "bin"
+        st_dir = root / "state"
+        for d in (
+            bin_dir, st_dir,
+            fs / "etc/systemd/system", fs / "etc/sysctl.d", fs / "etc/modules-load.d",
+            fs / "etc/tmpfiles.d", fs / "etc/default", fs / "var/backups",
+            fs / "proc/pressure", fs / "sys/class/block/nvme9n1p2/holders",
+            fs / "sys/module/zswap/parameters", fs / "sys/kernel/mm/transparent_hugepage",
+            fs / "dev/disk/by-partuuid",
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        nvme_dev = fs / "dev/nvme9n1p2"
+        nvme_dev.write_text("RAW_PART")
+        os.symlink(nvme_dev, fs / f"dev/disk/by-partuuid/{partuuid.lower()}")
+        (fs / "sys/class/block/nvme9n1p2/size").write_text(f"{64 * 1024 * 1024 * 2}\n")
+
+        def _skey(p: Path | str) -> str:
+            return re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.normpath(str(p)))
+
+        (st_dir / "base_free_kib").write_text(f"{(root_free_gib + orig_swapfile_gib) * 1048576}\n")
+        (st_dir / "part_fstype").write_text("")
+        (st_dir / "fail_on").write_text("")
+        (fs / "proc/meminfo").write_text(f"MemAvailable: {16 * 1048576} kB\n")
+        (fs / "proc/pressure/memory").write_text("some avg10=0.50 avg60=0.20 avg300=0.10 total=100\n")
+        (fs / "proc/crypto").write_text("name         : zstd\n")
+        (fs / "sys/kernel/mm/transparent_hugepage/defrag").write_text("always defer [never]\n")
+        if has_mthp_64k:
+            mthp = fs / "sys/kernel/mm/transparent_hugepage/hugepages-64kB"
+            mthp.mkdir(parents=True, exist_ok=True)
+            (mthp / "enabled").write_text("always inherit madvise [never]\n")
+        (fs / "sys/module/zswap/parameters/enabled").write_text("Y\n")
+        (fs / "sys/module/zswap/parameters/compressor").write_text(f"{orig_zswap_comp}\n")
+        (fs / "sys/module/zswap/parameters/zpool").write_text(f"{orig_zswap_zpool}\n")
+        (fs / "sys/module/zswap/parameters/max_pool_percent").write_text("15\n")
+        (fs / "sys/module/zswap/parameters/shrinker_enabled").write_text("N\n")
+        if has_zram0_sysfs:
+            zdir = fs / "sys/block/zram0"
+            zdir.mkdir(parents=True, exist_ok=True)
+            (zdir / "disksize").write_text(f"{32 * 1073741824}\n")
+            if has_zram0_backing_dev:
+                (zdir / "backing_dev").write_text(f"{nvme_dev}\n")
+        if has_zram_conf:
+            (fs / "etc/systemd/zram-generator.conf").write_text("[zram0]\nzram-size = 32768\n")
+        if has_99_zram:
+            (fs / "etc/sysctl.d/99-zram.conf").write_text("vm.swappiness = 180\nvm.page-cluster = 0\n")
+
+        swaps_lines = ["Filename\tType\tSize\tUsed\tPriority"]
+        if has_zram0_sysfs:
+            zdev = fs / "dev/zram0"
+            zdev.write_text("ZRAM")
+            swaps_lines.append(f"{zdev}\tpartition\t{32 * 1048576}\t{zram0_used_gib * 1048576}\t100")
+        sf = fs / "swapfile"
+        sf.write_text("SWAPSPACE2")
+        os.chmod(sf, 0o600)
+        (st_dir / f"size_{_skey(sf)}").write_text(f"{orig_swapfile_gib * 1073741824}\n{sf}\n")
+        (st_dir / f"sig_{_skey(sf)}").write_text("swap\n")
+        swaps_lines.append(f"{sf}\tfile\t{orig_swapfile_gib * 1048576}\t{swapfile_used_gib * 1048576}\t-2")
+        if orig_swapfile_unit:
+            (fs / "etc/systemd/system/swapfile.swap").write_text(f"[Unit]\nDescription=Orig\n[Swap]\nWhat={sf}\nPriority=-2\n")
+        (fs / "proc/swaps").write_text("\n".join(swaps_lines) + "\n")
+
+        ctl = root / "mock_ctl.py"
+        ctl.write_text(
+            f'''#!/usr/bin/env python3
+import os, pathlib, re, subprocess, sys
+FS, ST = pathlib.Path({str(fs)!r}), pathlib.Path({str(st_dir)!r})
+NVME, ZRAM = FS / "dev/nvme9n1p2", FS / "dev/zram0"
+def key(p: str) -> str: return re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.normpath(p))
+def check_fail(tag: str) -> None:
+    if (ST / "fail_on").read_text().strip() == tag:
+        (ST / "fail_on").write_text("")
+        sys.exit(1)
+def read_swaps() -> list[list[str]]:
+    return [ln.split() for ln in (FS / "proc/swaps").read_text().splitlines()[1:] if ln.strip()]
+def write_swaps(rows: list[list[str]]) -> None:
+    (FS / "proc/swaps").write_text("\\n".join(["Filename\\tType\\tSize\\tUsed\\tPriority", *("\\t".join(r) for r in rows)]) + "\\n")
+def alloc_kib() -> int:
+    tot = 0
+    for f in ST.glob("size_*"):
+        lines = f.read_text().splitlines()
+        if len(lines) == 2 and pathlib.Path(lines[1]).exists():
+            tot += int(lines[0]) // 1024
+    return tot
+cmd, args = sys.argv[1], sys.argv[2:]
+if cmd == "df":
+    avail = max(0, int((ST / "base_free_kib").read_text().strip()) - alloc_kib())
+    print("Filesystem 1024-blocks Used Available Capacity Mounted on")
+    print(f"/dev/root 999999999 100000 {{avail}} 50% /")
+elif cmd == "findmnt":
+    sys.exit(1)
+elif cmd == "lsblk":
+    dev = os.path.realpath(args[-1])
+    fst = (ST / "part_fstype").read_text().strip() if dev == str(NVME) else ""
+    mnt = "[SWAP]" if any(r[0] == dev for r in read_swaps()) else ""
+    print(f'TYPE="part" FSTYPE="{{fst}}" MOUNTPOINTS="{{mnt}}"')
+elif cmd == "blkid":
+    dev = os.path.realpath(args[-1])
+    if dev == str(NVME):
+        fst = (ST / "part_fstype").read_text().strip()
+    else:
+        sig_f = ST / f"sig_{{key(dev)}}"
+        fst = sig_f.read_text().strip() if sig_f.exists() else ""
+        if fst == "zeros":
+            fst = ""
+    if fst:
+        print(fst)
+        sys.exit(0)
+    sys.exit(2)
+elif cmd == "fallocate":
+    gib = int(args[args.index("-l") + 1].rstrip("G"))
+    target = args[-1]
+    if int((ST / "base_free_kib").read_text().strip()) - alloc_kib() < gib * 1048576:
+        sys.stderr.write("fallocate: No space left on device\\n")
+        sys.exit(1)
+    real_t = os.path.realpath(target)
+    p = pathlib.Path(target)
+    p.write_text("\\0" * 16)
+    os.chmod(p, 0o644)
+    (ST / f"size_{{key(real_t)}}").write_text(f"{{gib * 1073741824}}\\n{{real_t}}\\n")
+    (ST / f"sig_{{key(real_t)}}").write_text("zeros\\n")
+    check_fail("after_fallocate")
+elif cmd == "stat":
+    target = args[-1]
+    if "-c" in args and "%s" in args:
+        rt = os.path.realpath(target)
+        sf_sz = ST / f"size_{{key(rt)}}"
+        if sf_sz.exists():
+            print(sf_sz.read_text().splitlines()[0].strip())
+            sys.exit(0)
+    os.execv("/usr/bin/stat", ["/usr/bin/stat", *args])
+elif cmd == "rm":
+    for a in args:
+        if a.startswith("-"):
+            continue
+        ra = os.path.realpath(a)
+        if any(r[0] == ra for r in read_swaps()):
+            (ST / "unlinked_active_swap").write_text(f"{{a}} -> {{ra}}\\n")
+        p = pathlib.Path(a)
+        if p.is_symlink() or p.exists():
+            p.unlink()
+elif cmd == "mkswap":
+    check_fail("mkswap")
+    t = os.path.realpath(args[-1])
+    if t == str(NVME):
+        (ST / "part_fstype").write_text("swap\\n")
+    else:
+        pathlib.Path(t).write_text("SWAPSPACE2")
+        (ST / f"sig_{{key(t)}}").write_text("swap\\n")
+elif cmd == "wipefs":
+    if os.path.realpath(args[-1]) == str(NVME):
+        (ST / "part_fstype").write_text("")
+elif cmd == "swapon":
+    if any(a.startswith("--show") for a in args):
+        rows = read_swaps()
+        if any("NAME,PRIO" in a for a in args):
+            for r in rows:
+                print(f"{{r[0]}} {{r[4]}}")
+        else:
+            print("NAME TYPE SIZE USED PRIO")
+            for r in rows:
+                print(f"{{r[0]}} {{r[1]}} {{int(r[2])*1024}} {{int(r[3])*1024}} {{r[4]}}")
+        sys.exit(0)
+    prio = args[args.index("--priority") + 1] if "--priority" in args else "10"
+    t = os.path.realpath(args[-1])
+    if t not in (str(NVME), str(ZRAM)):
+        sig_f = ST / f"sig_{{key(t)}}"
+        mode = oct(pathlib.Path(t).stat().st_mode & 0o777)
+        if not sig_f.exists() or sig_f.read_text().strip() != "swap" or mode != "0o600":
+            sys.stderr.write(f"swapon: {{t}}: invalid swap header or permissions ({{mode}})\\n")
+            sys.exit(1)
+        sz_kib, stype = int((ST / f"size_{{key(t)}}").read_text().splitlines()[0]) // 1024, "file"
+    else:
+        sz_kib, stype = (64 if t == str(NVME) else 32) * 1048576, "partition"
+    rows = [r for r in read_swaps() if r[0] != t] + [[t, stype, str(sz_kib), "0", prio]]
+    write_swaps(rows)
+elif cmd == "swapoff":
+    t = os.path.realpath(args[-1])
+    rows = read_swaps()
+    vic = next((r for r in rows if r[0] == t), None)
+    if vic:
+        used = int(vic[3])
+        others = [r for r in rows if r[0] != t]
+        for r in others:
+            mv = min(used, int(r[2]) - int(r[3]))
+            r[3], used = str(int(r[3]) + mv), used - mv
+        if used > 0:
+            sys.stderr.write("swapoff: Cannot allocate memory\\n")
+            sys.exit(1)
+        write_swaps(others)
+elif cmd == "zramctl":
+    if "--reset" in args and (FS / "sys/block/zram0").exists():
+        (FS / "sys/block/zram0/disksize").write_text("0\\n")
+        if (FS / "sys/block/zram0/backing_dev").exists():
+            (FS / "sys/block/zram0/backing_dev").write_text("none\\n")
+elif cmd == "systemd-escape":
+    mapped = ["/" + str(pathlib.Path(a).relative_to(FS)) if a.startswith(str(FS) + "/") else a for a in args]
+    os.execv("/usr/bin/systemd-escape", ["/usr/bin/systemd-escape", *mapped])
+elif cmd == "systemctl":
+    sub, units = args[0], [a for a in args[1:] if not a.startswith("-")]
+    if sub in ("cat", "list-unit-files"):
+        u = units[-1]
+        if (FS / f"etc/systemd/system/{{u}}").exists() or u in ("dev-zram0.swap", "systemd-zram-setup@zram0.service", "earlyoom.service"):
+            print(u)
+            sys.exit(0)
+        sys.exit(1)
+    if sub == "is-active":
+        sys.exit(1)
+    if sub in ("enable", "start"):
+        act = (sub == "start") or ("--now" in args)
+        for u in units:
+            check_fail(f"systemctl_{{u}}")
+            uf = FS / f"etc/systemd/system/{{u}}"
+            if u.endswith(".swap") and uf.exists():
+                txt = uf.read_text()
+                m, pm = re.search(r"^What=(.+)$", txt, re.M), re.search(r"^Priority=(.+)$", txt, re.M)
+                if m:
+                    what = m.group(1).strip()
+                    rel = "/" + str(pathlib.Path(what).relative_to(FS)) if what.startswith(str(FS)) else what
+                    exp = subprocess.check_output(["/usr/bin/systemd-escape", "--path", "--suffix=swap", rel], text=True).strip()
+                    if u != exp:
+                        sys.stderr.write(f"systemd: {{u}}: What={{rel}} != {{exp}}\\n")
+                        sys.exit(1)
+                    if act:
+                        subprocess.run([sys.executable, __file__, "swapon", "--priority", (pm.group(1).strip() if pm else "-2"), what], check=True)
+            elif u == "systemd-zram-setup@zram0.service" and act:
+                zdir = FS / "sys/block/zram0"
+                zdir.mkdir(parents=True, exist_ok=True)
+                (zdir / "disksize").write_text(f"{{32 * 1073741824}}\\n")
+                (zdir / "backing_dev").write_text(f"{{NVME}}\\n")
+                (FS / "dev/zram0").write_text("ZRAM")
+            elif u == "dev-zram0.swap" and act:
+                subprocess.run([sys.executable, __file__, "swapon", "--priority", "100", str(ZRAM)], check=True)
+    if sub in ("stop", "disable") and ("--now" in args or sub == "stop"):
+        for u in units:
+            uf = FS / f"etc/systemd/system/{{u}}"
+            if u.endswith(".swap") and uf.exists():
+                m = re.search(r"^What=(.+)$", uf.read_text(), re.M)
+                if m:
+                    subprocess.run([sys.executable, __file__, "swapoff", m.group(1).strip()], check=True)
+elif cmd == "sysctl":
+    if args[:2] == ["-n", "vm.compaction_proactiveness"]:
+        print("0")
+elif cmd in ("modinfo", "modprobe", "filefrag"):
+    sys.exit(0)
+'''
+        )
+        ctl.chmod(0o755)
+        for t in ("df", "findmnt", "lsblk", "blkid", "fallocate", "stat", "rm", "mkswap", "wipefs", "swapon", "swapoff", "zramctl", "systemd-escape", "systemctl", "sysctl", "modinfo", "modprobe", "filefrag"):
+            w = bin_dir / t
+            if t == "stat":
+                w.write_text(f'#!/usr/bin/env bash\nif [[ "${{1:-}}" != "-c" || "${{2:-}}" != "%s" ]]; then exec /usr/bin/stat "$@"; fi\nexec python3 "{ctl}" "stat" "$@"\n')
+            else:
+                w.write_text(f'#!/usr/bin/env bash\nexec python3 "{ctl}" "{t}" "$@"\n')
+            w.chmod(0o755)
+
+        def _rewrite(src: Path) -> Path:
+            txt = src.read_text().replace('"$EUID" -ne 0', "0 -ne 0")
+            txt = re.sub(
+                r"(?<![A-Za-z0-9_./])(/etc/|/sys/|/proc/|/var/|/dev/(?!null\b)|/swapfile(?![A-Za-z0-9_.-]*\.swap))",
+                lambda m: str(fs) + m.group(1),
+                txt,
+            )
+            txt = txt.replace(
+                '_is_block_dev() {\n    [[ -b "$1" ]]\n}',
+                f'_is_block_dev() {{ [[ "$1" == "{nvme_dev}" || "$1" == "{fs}/dev/disk/by-partuuid/"* ]]; }}',
+            )
+            dst = root / src.name
+            dst.write_text(txt)
+            dst.chmod(0o755)
+            return dst
+
+        apply_sb = _rewrite(ops_dir / "apply_swap_migration.sh")
+        rb_sb = _rewrite(ops_dir / "rollback_swap_migration.sh")
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["SYS_BLOCK_ROOT"] = str(fs / "sys/class/block")
+
+        def _run(script: Path, *extra: str, fail_on: str = "", uuid: str = partuuid) -> subprocess.CompletedProcess[str]:
+            (st_dir / "fail_on").write_text(fail_on)
+            return subprocess.run(
+                ["bash", str(script), "--partuuid", uuid, *extra],
+                capture_output=True, text=True, env=env, cwd=str(root),
+            )
+
+        return {"fs": fs, "state": st_dir, "apply_sb": apply_sb, "rb_sb": rb_sb, "run": _run, "partuuid": partuuid}
+
+    def test_p15_swap_migration_c2_m19abc_regressions(self) -> None:
+        """C2, BUG-arch-4d, M19a/b/c: leaf-symlink reject, inode match, unit naming, rollback space/retry, optional configs, zswap restore."""
+        ops_dir = Path(__file__).resolve().parent / "ops" / "swap-migration"
+        apply_sh, rb_sh = ops_dir / "apply_swap_migration.sh", ops_dir / "rollback_swap_migration.sh"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) C2: Reject leaf symlink (including trailing slash), root '/', and directory --swapfile in BOTH scripts.
+            real_sf = root / "real_sf"
+            real_sf.write_text("x")
+            leaf_sym = root / "leaf_sym"
+            os.symlink(real_sf, leaf_sym)
+            sf_dir = root / "sf_dir"
+            sf_dir.mkdir()
+            for script in (apply_sh, rb_sh):
+                for bad_sf in (str(leaf_sym), f"{leaf_sym}/", "/", "///", str(sf_dir)):
+                    p = subprocess.run(
+                        ["bash", str(script), "--partuuid", "11111111-2222-3333-4444-555555555555", "--swapfile", bad_sf, "--dry-run"],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(p.returncode, 2, f"{script.name} must reject --swapfile {bad_sf!r}")
+
+            # 2) C2: is_swap_active / other_swap_free_kib / swap_used_kib match by canonical path AND (st_dev, st_ino) hard-link!
+            sf_orig = root / "active_sf"
+            sf_orig.write_text("SWAP")
+            sf_hardlink = root / "active_sf_hardlink"
+            os.link(sf_orig, sf_hardlink)
+            swaps_f = root / "swaps_inode"
+            swaps_f.write_text(
+                "Filename\tType\tSize\tUsed\tPriority\n"
+                f"{sf_orig}\tfile\t{32 * 1048576}\t{10 * 1048576}\t10\n"
+                f"/dev/other0\tpartition\t{16 * 1048576}\t{2 * 1048576}\t10\n"
+            )
+            for script in (apply_sh, rb_sh):
+                probe = subprocess.run(
+                    [
+                        "bash", "-c",
+                        f"eval \"$(sed -n '/^is_swap_active()/,/^}}/p; /^other_swap_free_kib()/,/^}}/p; /^swap_used_kib()/,/^}}/p' {script})\"; "
+                        f"is_swap_active '{sf_hardlink}' '{swaps_f}' && a=1 || a=0; "
+                        f"is_swap_active '{root}//./active_sf' '{swaps_f}' && b=1 || b=0; "
+                        f"echo \"$a $b $(other_swap_free_kib '{sf_hardlink}' '{swaps_f}') $(swap_used_kib '{sf_hardlink}' '{swaps_f}')\"",
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(probe.stdout.strip(), f"1 1 {14 * 1048576} {10 * 1048576}")
+
+            # 3) M19a: Pure-bash systemd_escape_swap_unit fallback matches real host systemd-escape across tricky paths.
+            for p_in in ("/swapfile", "/var/swapfile", "/mnt/my-disk/swap.file", "/.hidden", "/var/.hidden", "/var/a+b", "/var/swap_1"):
+                expected = subprocess.check_output(["systemd-escape", "--path", "--suffix=swap", "--", p_in], text=True).strip()
+                fn_src = subprocess.check_output(["sed", "-n", "/^systemd_escape_swap_unit()/,/^}/p", str(apply_sh)], text=True)
+                fb_out = subprocess.check_output(
+                    ["bash", "-c", f"command() {{ return 1; }}\n{fn_src}\nsystemd_escape_swap_unit '{p_in}'"],
+                    text=True,
+                ).strip()
+                self.assertEqual(fb_out, expected, f"pure-bash fallback mismatch for {p_in}")
+
+            # 4) C2 + M19a + BUG-arch-4d: Non-canonical dir alias never unlinks active swap; custom --swapfile /var/swapfile
+            #    derives var-swapfile.swap; uppercase --partuuid is lowercased cleanly.
+            sb1 = self._make_fake_root_swap_env(root / "sb1", root_free_gib=140, orig_swapfile_unit=False, zram0_used_gib=10, swapfile_used_gib=10)
+            fs1 = sb1["fs"]
+            alias_dir = fs1 / "mnt_alias"  # type: ignore[operator]
+            os.symlink(fs1, alias_dir)  # type: ignore[arg-type]
+            upper_uuid = str(sb1["partuuid"]).upper()
+            r_alias = sb1["run"](sb1["apply_sb"], "--swapfile", str(alias_dir / "swapfile"), "--execute", uuid=upper_uuid)  # type: ignore[operator]
+            self.assertEqual(r_alias.returncode, 0, r_alias.stderr)
+            self.assertFalse((sb1["state"] / "unlinked_active_swap").exists(), "C2: active swapfile was unlinked!")  # type: ignore[operator]
+            self.assertTrue((fs1 / "etc/systemd/system/swapfile.swap").exists())  # type: ignore[operator]
+
+            sb_custom = self._make_fake_root_swap_env(root / "sb_custom", root_free_gib=140, swapfile_used_gib=0, zram0_used_gib=4)
+            fs_c = sb_custom["fs"]
+            custom_sf = fs_c / "var/swapfile"  # type: ignore[operator]
+            custom_sf.parent.mkdir(parents=True, exist_ok=True)
+            r_cust = sb_custom["run"](sb_custom["apply_sb"], "--swapfile", str(custom_sf), "--execute", uuid=upper_uuid)  # type: ignore[operator]
+            self.assertEqual(r_cust.returncode, 0, r_cust.stderr)
+            self.assertTrue((fs_c / "etc/systemd/system/var-swapfile.swap").exists())  # type: ignore[operator]
+            zcfg_txt = (fs_c / "etc/systemd/system/zswap-configure.service").read_text()  # type: ignore[operator]
+            self.assertIn("Before=swap.target var-swapfile.swap ", zcfg_txt)
+            state_txt = (fs_c / "var/backups/nvfolio-swap/original/state.env").read_text()  # type: ignore[operator]
+            self.assertIn("SWAPFILE_UNIT=var-swapfile.swap", state_txt)
+            r_cust_rb = sb_custom["run"](sb_custom["rb_sb"], "--swapfile", str(custom_sf), "--execute", uuid=upper_uuid)  # type: ignore[operator]
+            self.assertEqual(r_cust_rb.returncode, 0, r_cust_rb.stderr)
+
+            # 5) M19b Case 1 (crash in Stage 4 -> 70 GiB free) AND Case 2 (clean apply -> 78 GiB free) both roll back cleanly!
+            sb_c4 = self._make_fake_root_swap_env(root / "sb_c4", root_free_gib=110, zram0_used_gib=20, swapfile_used_gib=28)
+            nvme_unit = f"dev-disk-by\\x2dpartuuid-{str(sb_c4['partuuid']).replace('-', chr(92) + 'x2d')}.swap"
+            r_c4_ap = sb_c4["run"](sb_c4["apply_sb"], "--execute", fail_on=f"systemctl_{nvme_unit}")  # type: ignore[operator]
+            self.assertNotEqual(r_c4_ap.returncode, 0)
+            r_c4_rb = sb_c4["run"](sb_c4["rb_sb"], "--execute")  # type: ignore[operator]
+            self.assertEqual(r_c4_rb.returncode, 0, f"70 GiB crash-in-Stage-4 rollback failed: {r_c4_rb.stderr}")
+
+            sb_78 = self._make_fake_root_swap_env(root / "sb_78", root_free_gib=110, zram0_used_gib=20, swapfile_used_gib=28)
+            self.assertEqual(sb_78["run"](sb_78["apply_sb"], "--execute").returncode, 0)  # type: ignore[operator]
+            r_78_rb = sb_78["run"](sb_78["rb_sb"], "--execute")  # type: ignore[operator]
+            self.assertEqual(r_78_rb.returncode, 0, f"78 GiB post-apply rollback failed: {r_78_rb.stderr}")
+
+            # 6) M19b Case 3: Crash in rollback Step 4 right after fallocate -l 32G -> retry runs chmod+mkswap and succeeds!
+            sb_unfmt = self._make_fake_root_swap_env(root / "sb_unfmt", root_free_gib=140, zram0_used_gib=4, swapfile_used_gib=4)
+            self.assertEqual(sb_unfmt["run"](sb_unfmt["apply_sb"], "--execute").returncode, 0)  # type: ignore[operator]
+            r_uf1 = sb_unfmt["run"](sb_unfmt["rb_sb"], "--execute", fail_on="after_fallocate")  # type: ignore[operator]
+            self.assertNotEqual(r_uf1.returncode, 0)
+            r_uf2 = sb_unfmt["run"](sb_unfmt["rb_sb"], "--execute")  # type: ignore[operator]
+            self.assertEqual(r_uf2.returncode, 0, f"unformatted 32 GiB retry failed: {r_uf2.stderr}")
+            self.assertIn("running mkswap", r_uf2.stdout)
+
+            # 7) M19c: Missing optional configs & sysfs, full zswap param restore (lzo/zsmalloc/15/N), relative --backup-root.
+            sb_opt = self._make_fake_root_swap_env(
+                root / "sb_opt", root_free_gib=140,
+                has_99_zram=False, has_zram_conf=False, has_zram0_sysfs=False, has_mthp_64k=False,
+                zram0_used_gib=0, swapfile_used_gib=4, orig_zswap_comp="lzo", orig_zswap_zpool="zsmalloc",
+            )
+            fs_o = sb_opt["fs"]
+            r_opt_ap = sb_opt["run"](sb_opt["apply_sb"], "--backup-root", "rel-bk", "--execute")  # type: ignore[operator]
+            self.assertEqual(r_opt_ap.returncode, 0, r_opt_ap.stderr)
+            orig_lnk = root / "sb_opt" / "rel-bk" / "original"
+            self.assertTrue(orig_lnk.is_symlink() and orig_lnk.is_dir(), "relative --backup-root created dangling original symlink")
+            self.assertEqual((fs_o / "sys/module/zswap/parameters/compressor").read_text().strip(), "zstd")  # type: ignore[operator]
+            r_opt_rb = sb_opt["run"](sb_opt["rb_sb"], "--backup-root", "rel-bk", "--execute")  # type: ignore[operator]
+            self.assertEqual(r_opt_rb.returncode, 0, f"optional-config/sysfs rollback failed: {r_opt_rb.stderr}")
+            self.assertEqual((fs_o / "sys/module/zswap/parameters/compressor").read_text().strip(), "lzo")  # type: ignore[operator]
+            self.assertEqual((fs_o / "sys/module/zswap/parameters/zpool").read_text().strip(), "zsmalloc")  # type: ignore[operator]
+            self.assertEqual((fs_o / "sys/module/zswap/parameters/max_pool_percent").read_text().strip(), "15")  # type: ignore[operator]
+            self.assertEqual((fs_o / "sys/module/zswap/parameters/shrinker_enabled").read_text().strip(), "N")  # type: ignore[operator]
+            self.assertEqual((fs_o / "sys/module/zswap/parameters/enabled").read_text().strip(), "Y")  # type: ignore[operator]
+            self.assertFalse((fs_o / "etc/systemd/zram-generator.conf").exists() or (fs_o / "etc/systemd/zram-generator.conf").is_symlink())  # type: ignore[operator]
+            self.assertFalse((fs_o / "etc/sysctl.d/99-zram.conf").exists())  # type: ignore[operator]
+
+            # 8) M19c: Active in-RAM zram0 without CONFIG_ZRAM_WRITEBACK (backing_dev absent) works cleanly.
+            sb_nobd = self._make_fake_root_swap_env(
+                root / "sb_nobd", root_free_gib=140, has_zram0_backing_dev=False, zram0_used_gib=4, swapfile_used_gib=4,
+            )
+            self.assertEqual(sb_nobd["run"](sb_nobd["apply_sb"], "--execute").returncode, 0)  # type: ignore[operator]
+            self.assertEqual(sb_nobd["run"](sb_nobd["rb_sb"], "--execute").returncode, 0)  # type: ignore[operator]
 
 
 def dataclasses_replace_path(sc: cr.ScopeInfo, new_path: Path) -> cr.ScopeInfo:

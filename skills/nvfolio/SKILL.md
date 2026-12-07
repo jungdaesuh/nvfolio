@@ -56,7 +56,7 @@ Choose the lowest-risk layer that fits the workload:
    ```bash
    python3 cold_reclaim.py --dry-run --json --protect my_compute_binary
    ```
-2. **Protection list:** Pass workload-specific binaries via repeatable `--protect COMM` or `NVFOLIO_PROTECT_COMMS=comm1,comm2`.
+2. **Protection list:** Pass workload-specific binaries via repeatable `--protect COMM` or `NVFOLIO_PROTECT_COMMS=comm1,comm2`. Non-glob entries are UTF-8 byte-truncated to Linux's 15-byte `TASK_COMM_LEN - 1` limit so names longer than 15 bytes match `/proc/<pid>/comm`; glob patterns (`*`, `?`, `[`) match `comm` directly (truncating any literal prefix longer than 15 bytes).
 3. **Apply only with explicit approval and headroom:**
    ```bash
    python3 cold_reclaim.py --apply --min-swap-free-gib 5.0 --max-psi-avg10 1.0
@@ -77,7 +77,7 @@ Choose the lowest-risk layer that fits the workload:
    bash ops/swap-migration/apply_swap_migration.sh --partuuid <UUID> --dry-run
    bash ops/swap-migration/rollback_swap_migration.sh --partuuid <UUID> --dry-run
    ```
-4. Preserve the 5-point raw-partition proof (`findmnt`, sysfs `holders/`, `lsblk`, `blkid -p`, `/proc/swaps`), the `allow_active_swap=1` (Step 0) vs `0` (Step 3 pre-`wipefs`) separation for `lsblk`'s `[SWAP]` token, and the `zswap` disable-before-compressor-change ordering.
+4. Preserve the 5-point raw-partition proof (`findmnt`, sysfs `holders/`, `lsblk`, `blkid -p`, `/proc/swaps`), the `allow_active_swap=1` (Step 0) vs `0` (Step 2 pre-`wipefs`) separation for `lsblk`'s `[SWAP]` token, canonicalized `--swapfile` matching by path and `(st_dev, st_ino)` with dynamic `systemd-escape --path --suffix=swap` unit naming, and the `zswap` disable-before-compressor-change ordering (restoring saved `zswap` parameters and optional configs from `state.env` on rollback).
 
 ---
 

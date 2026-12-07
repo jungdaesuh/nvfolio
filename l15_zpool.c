@@ -15,7 +15,8 @@ extern int LZ4_decompress_safe(const char *src, char *dst, int compressedSize, i
 #define L15_MAX_PAGE_SIZE      (16u * 1024u * 1024u)
 #define L15_PREFILTER_BYTES    2048u
 #define L15_PREFILTER_MAX_OUT  1843u /* 90% of 2048 -> ~1.11x pre-filter gate */
-#define L15_MIN_SEGS           4u
+#define L15_HARD_MIN_SEGS      2u
+#define L15_PREF_MIN_SEGS      4u
 #define L15_MAX_SEGS           256u
 
 typedef struct {
@@ -65,6 +66,7 @@ struct l15_zpool {
     uint8_t *comp_scratch;
     size_t comp_scratch_len;
     uint8_t *evict_scratch;
+    uint8_t in_evict_cb;
 
     l15_zpool_stats_t stats;
 };
@@ -200,14 +202,18 @@ static int reclaim_segment(l15_zpool_t *p, uint32_t seg_id, l15_evict_cb_t on_ev
             if (dec != (int)p->page_size) {
                 return -EIO;
             }
+            p->in_evict_cb = 1u;
             int cb_rc = on_evict(hdr.page_idx, 1, p->evict_scratch, cb_ctx);
+            p->in_evict_cb = 0u;
             if (cb_rc != 0) {
                 return cb_rc < 0 ? cb_rc : -EIO;
             }
             p->stats.evictions_dirty++;
         } else {
             if (on_evict) {
+                p->in_evict_cb = 1u;
                 int cb_rc = on_evict(hdr.page_idx, 0, NULL, cb_ctx);
+                p->in_evict_cb = 0u;
                 if (cb_rc != 0) {
                     return cb_rc < 0 ? cb_rc : -EIO;
                 }
@@ -216,7 +222,11 @@ static int reclaim_segment(l15_zpool_t *p, uint32_t seg_id, l15_evict_cb_t on_ev
         }
 
         seg->evict_cursor = off + (uint32_t)rlen;
-        unlink_live_slot(p, s);
+        /* Always re-lookup after user callback; never dereference pre-callback slot pointer. */
+        l15_slot_t *cur = ht_find(p, hdr.page_idx);
+        if (cur != NULL && cur->seg_id == seg_id && cur->seg_off == off && cur->gen == hdr.gen) {
+            unlink_live_slot(p, cur);
+        }
     }
 
     seg->write_pos = 0;
@@ -264,20 +274,32 @@ int l15_zpool_create(size_t page_size, size_t max_bytes, l15_zpool_t **out_pool)
     if (max_bytes <= fixed_min) return -EINVAL;
     size_t avail = max_bytes - fixed_min;
 
-    /* Choose segment geometry (4..256 segments, capped at 1 GiB/seg for u32 offsets). */
+    size_t max_admit_bytes = (page_size * 4u) / 5u; /* Require R >= 1.25x */
+    /* Tight segment floor: l15_zpool_put rejects csz > max_admit_bytes, so every
+     * admitted record has rec_total_bytes(csz) <= min_seg. */
+    size_t min_seg = align64(sizeof(l15_rec_hdr_t) + max_admit_bytes);
+
+    /* Choose segment geometry (prefer 4..256 segments, scaling down to 2 for small pools
+     * such as 256 KiB / 64 KiB folios so each segment still holds any admitted record). */
     size_t target_seg = page_size * 4u;
     if (target_seg < 256u * 1024u) target_seg = 256u * 1024u;
     size_t raw_segs = avail / target_seg;
     uint32_t num_segs = (raw_segs > L15_MAX_SEGS) ? L15_MAX_SEGS
-                       : (raw_segs < L15_MIN_SEGS ? L15_MIN_SEGS : (uint32_t)raw_segs);
+                       : (raw_segs < L15_PREF_MIN_SEGS ? L15_PREF_MIN_SEGS : (uint32_t)raw_segs);
 
-    size_t seg_meta_bytes = align64((size_t)num_segs * sizeof(l15_seg_t));
-    if (avail <= seg_meta_bytes) return -EINVAL;
-    size_t data_avail = avail - seg_meta_bytes;
-    size_t seg_bytes = (data_avail / num_segs) & ~(size_t)63u;
-    if (seg_bytes > (1ULL << 30)) seg_bytes = (1ULL << 30);
-    size_t min_seg = align64(sizeof(l15_rec_hdr_t) + page_size);
-    if (seg_bytes < min_seg) return -EINVAL;
+    size_t seg_meta_bytes = 0;
+    size_t seg_bytes = 0;
+    for (;;) {
+        seg_meta_bytes = align64((size_t)num_segs * sizeof(l15_seg_t));
+        if (avail > seg_meta_bytes) {
+            size_t data_avail = avail - seg_meta_bytes;
+            seg_bytes = (data_avail / num_segs) & ~(size_t)63u;
+            if (seg_bytes > (1ULL << 30)) seg_bytes = (1ULL << 30);
+            if (seg_bytes >= min_seg) break;
+        }
+        if (num_segs <= L15_HARD_MIN_SEGS) return -EINVAL;
+        num_segs--;
+    }
 
     size_t data_cap = seg_bytes * (size_t)num_segs;
     size_t total_dram = struct_len + comp_scratch_len + evict_scratch_len + ht_bytes + seg_meta_bytes + data_cap;
@@ -306,7 +328,7 @@ int l15_zpool_create(size_t page_size, size_t max_bytes, l15_zpool_t **out_pool)
     p->page_size = page_size;
     p->max_bytes = max_bytes;
     p->total_dram_bytes = total_dram;
-    p->max_admit_bytes = (page_size * 4u) / 5u; /* Require R >= 1.25x */
+    p->max_admit_bytes = max_admit_bytes;
     p->table_cap = table_cap;
     p->table_mask = table_cap - 1u;
     p->max_entries = (table_cap * 7u) / 10u;
@@ -325,7 +347,7 @@ int l15_zpool_create(size_t page_size, size_t max_bytes, l15_zpool_t **out_pool)
 }
 
 void l15_zpool_destroy(l15_zpool_t *pool) {
-    if (!pool) return;
+    if (!pool || pool->in_evict_cb) return;
     free(pool->backing_arena);
 }
 
@@ -336,6 +358,7 @@ int l15_zpool_put(l15_zpool_t *pool,
                   l15_evict_cb_t on_evict,
                   void *cb_ctx) {
     if (!pool || !raw_page) return -EINVAL;
+    if (pool->in_evict_cb) return -EBUSY;
 
     /* Always invalidate any stale prior copy before admitting OR bypassing (prevents P308 stale reads). */
     l15_slot_t *existing = ht_find(pool, page_idx);
@@ -432,6 +455,7 @@ int l15_zpool_get(l15_zpool_t *pool,
                   int *out_is_dirty,
                   int remove_on_hit) {
     if (!pool || !out_raw_page) return -EINVAL;
+    if (remove_on_hit && pool->in_evict_cb) return -EBUSY;
     l15_slot_t *s = ht_find(pool, page_idx);
     if (!s) {
         pool->stats.gets_miss++;
@@ -463,6 +487,7 @@ int l15_zpool_contains(const l15_zpool_t *pool, uint64_t page_idx) {
 
 int l15_zpool_remove(l15_zpool_t *pool, uint64_t page_idx) {
     if (!pool) return 0;
+    if (pool->in_evict_cb) return -EBUSY;
     l15_slot_t *s = ht_find(pool, page_idx);
     if (!s) return 0;
     unlink_live_slot(pool, s);
@@ -520,6 +545,7 @@ int l15_zpool_pop_oldest(l15_zpool_t *pool,
                          int *out_is_dirty,
                          void *out_raw_page) {
     if (!pool) return -EINVAL;
+    if (pool->in_evict_cb) return -EBUSY;
 
     uint32_t seg_id = 0, off = 0;
     size_t rlen = 0;
@@ -560,6 +586,7 @@ int l15_zpool_drain_oldest(l15_zpool_t *pool,
                            l15_evict_cb_t on_evict,
                            void *cb_ctx) {
     if (!pool) return -EINVAL;
+    if (pool->in_evict_cb) return -EBUSY;
 
     uint32_t seg_id = 0, off = 0;
     size_t rlen = 0;
@@ -582,14 +609,18 @@ int l15_zpool_drain_oldest(l15_zpool_t *pool,
         if (dec != (int)pool->page_size) {
             return -EIO;
         }
+        pool->in_evict_cb = 1u;
         int cb_rc = on_evict(hdr.page_idx, 1, pool->evict_scratch, cb_ctx);
+        pool->in_evict_cb = 0u;
         if (cb_rc != 0) {
             return cb_rc < 0 ? cb_rc : -EIO;
         }
         pool->stats.evictions_dirty++;
     } else {
         if (on_evict) {
+            pool->in_evict_cb = 1u;
             int cb_rc = on_evict(hdr.page_idx, 0, NULL, cb_ctx);
+            pool->in_evict_cb = 0u;
             if (cb_rc != 0) {
                 return cb_rc < 0 ? cb_rc : -EIO;
             }
@@ -598,7 +629,11 @@ int l15_zpool_drain_oldest(l15_zpool_t *pool,
     }
 
     pool->segs[seg_id].evict_cursor = off + (uint32_t)rlen;
-    unlink_live_slot(pool, s);
+    /* Always re-lookup after user callback; never dereference pre-callback slot pointer. */
+    l15_slot_t *cur = ht_find(pool, hdr.page_idx);
+    if (cur != NULL && cur->seg_id == seg_id && cur->seg_off == off && cur->gen == hdr.gen) {
+        unlink_live_slot(pool, cur);
+    }
     advance_empty_tails(pool);
     return 1;
 }

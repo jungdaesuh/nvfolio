@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Fixed-budget L1.5 LZ4 compressed DRAM pool (Wave 2D).
  * Allocates all metadata, scratch, and log-structured ring storage upfront so
@@ -20,7 +24,9 @@ typedef enum {
 } l15_status_t;
 
 /* Invoked before evicting a live dirty page from L1.5 (and clean pages if desired).
- * Return 0 on success; non-zero aborts eviction without losing the entry. */
+ * Return 0 on success; non-zero aborts eviction without losing the entry.
+ * Re-entrancy contract: mutating l15_zpool_* calls from inside on_evict fail with
+ * -EBUSY (and l15_zpool_destroy is a no-op); read-only queries remain allowed. */
 typedef int (*l15_evict_cb_t)(uint64_t page_idx,
                               int is_dirty,
                               const void *raw_page,
@@ -69,7 +75,8 @@ int l15_zpool_get(l15_zpool_t *pool,
 /* O(1) presence query (no decompression). Returns 1 if present, 0 otherwise. */
 int l15_zpool_contains(const l15_zpool_t *pool, uint64_t page_idx);
 
-/* O(1) remove page_idx if present. Returns 1 if removed, 0 if absent. */
+/* O(1) remove page_idx if present. Returns 1 if removed, 0 if absent, or -EBUSY
+ * if called re-entrantly from inside an on_evict callback. */
 int l15_zpool_remove(l15_zpool_t *pool, uint64_t page_idx);
 
 /* Pop the oldest live entry (FIFO) for proactive writeback/draining.
@@ -91,5 +98,9 @@ int l15_zpool_drain_oldest(l15_zpool_t *pool,
                            void *cb_ctx);
 
 void l15_zpool_get_stats(const l15_zpool_t *pool, l15_zpool_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MEMTIER_L15_ZPOOL_H */

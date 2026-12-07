@@ -1,7 +1,7 @@
 ---- MODULE ce4_multithread_wp_starvation ----
 EXTENDS Naturals, FiniteSets
 
-\* Next-Generation Formal Protocol Specification for /data/code/infra/memtier
+\* Next-Generation Formal Protocol Specification for nvfolio
 \* Closes ALL model-to-code drift gaps from MemTierProtocol.tla:
 \*  1. Multi-page (Pages = {1, 2}) with hard DramBudget enforcement
 \*  2. Bounded bounce-buffer pool (PoolSize, WbReserve, ReadSlotCap) + exact conservation law

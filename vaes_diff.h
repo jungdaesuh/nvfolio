@@ -3,6 +3,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /*
  * Sub-page (4 KiB) 128-bit content digest & dirty-bitmask diff engine.
@@ -74,8 +79,15 @@ uint64_t vaes_diff_folio(const void *folio,
                          const vaes_digest128_t *baseline,
                          vaes_digest128_t *out_new);
 
+/* Digest a 64 KiB folio (16 x 4 KiB subpages) using the default key.
+ * If folio64k == NULL && out != NULL, zeroes *out (matching vaes_hash_4k). */
 static inline void vaes_digest_64k(const void *folio64k, vaes_folio64k_digest_t *out) {
-    (void)vaes_digest_folio(folio64k, VAES_64K_SUBPAGES, out ? out->sub : NULL);
+    if (!out) return;
+    if (!folio64k) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    (void)vaes_digest_folio(folio64k, VAES_64K_SUBPAGES, out->sub);
 }
 
 /* Diff a 64 KiB folio (16 x 4 KiB subpages). Fail-safe: returns 0xFFFFu on invalid args. */
@@ -90,5 +102,9 @@ static inline uint16_t vaes_diff_64k(const void *folio64k,
 
 /* Active runtime backend identifier ("avx512-vaes2" or "scalar-aes128"). */
 const char *vaes_diff_backend_name(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MEMTIER_VAES_DIFF_H */

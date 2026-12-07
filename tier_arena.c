@@ -47,6 +47,7 @@ typedef enum { CMD_NONE = 0, CMD_STOP, CMD_EVICT_ALL, CMD_RESET_STATS, CMD_GET_S
 /* /proc/self/pagemap entry bits (Linux ABI): distinguish mapped (present OR swapped) vs pte_none. */
 #define PM_ENTRY_PRESENT (1ULL << 63)
 #define PM_ENTRY_SWAPPED (1ULL << 62)
+#define PM_ENTRY_UFFD_WP (1ULL << 57)
 #define PM_ENTRY_MAPPED  (PM_ENTRY_PRESENT | PM_ENTRY_SWAPPED)
 #define TAG_POLL_CMD     (TAG_CTRL_BIT | 2ULL)
 #define TAG_TIMEOUT      (TAG_CTRL_BIT | 3ULL)
@@ -608,6 +609,8 @@ static int stitch_split_folio(tier_shard_t *sh,
     return saw_hole ? 1 : 0;
 }
 
+static int uffd_wp_page(tier_shard_t *sh, uint64_t lp, int enable_wp);
+
 /* F5 / DS-Arena Minor 1: Budget-tracked ghost helpers for non-resident states (Q_RESCUE). */
 static inline void ghost_mark_nonres(tier_shard_t *sh, uint64_t lp) {
     page_meta_t *m = &sh->meta[lp];
@@ -625,6 +628,35 @@ static inline void ghost_clear_nonres(tier_shard_t *sh, uint64_t lp) {
     }
 }
 
+/* C1: Single gateway for EVERY FL_GHOST_MAPPED transition (eviction AND all 6 install paths).
+ * Requires UFFDIO_WRITEPROTECT(mode=WP) == 0 BEFORE marking FL_GHOST_MAPPED so no woken
+ * writer can ever mutate a ghost subpage without trapping on WP.
+ * Returns: 0 if folio is actually fully unmapped (pte_none), 1 if WP-verified FL_GHOST_MAPPED
+ * was armed, or -EIO (sticky_data_loss=1, FL_GHOST_MAPPED NOT set) if both unmap & WP failed. */
+static int enter_ghost_wp_verified(tier_shard_t *sh, uint64_t lp, int as_nonres) {
+    page_meta_t *m = &sh->meta[lp];
+    if (uffd_wp_page(sh, lp, 1) == 0) {
+        if (range_any_mapped(sh, page_addr_l(sh, lp), sh->page_size) == 0) {
+            if (as_nonres) ghost_clear_nonres(sh, lp);
+            else m->flags &= (uint16_t)~FL_GHOST_MAPPED;
+            return 0;
+        }
+        if (as_nonres) ghost_mark_nonres(sh, lp);
+        else m->flags |= FL_GHOST_MAPPED;
+        return 1;
+    }
+    if (unmap_range_verified(page_addr_l(sh, lp), sh->page_size, sh) == 0) {
+        if (as_nonres) ghost_clear_nonres(sh, lp);
+        else m->flags &= (uint16_t)~FL_GHOST_MAPPED;
+        return 0;
+    }
+    sh->stats.io_errors++;
+    sh->sticky_data_loss = 1;
+    if (as_nonres) ghost_clear_nonres(sh, lp);
+    else m->flags &= (uint16_t)~FL_GHOST_MAPPED;
+    return -EIO;
+}
+
 static void ghost_transition_nonres_to_res_or_clear(tier_shard_t *sh, uint64_t lp) {
     page_meta_t *m = &sh->meta[lp];
     if (!(m->flags & FL_GHOST_MAPPED)) {
@@ -637,10 +669,36 @@ static void ghost_transition_nonres_to_res_or_clear(tier_shard_t *sh, uint64_t l
         return;
     }
     if (sh->ghost_nonres_pages > 0) sh->ghost_nonres_pages--;
+    if (uffd_wp_page(sh, lp, 1) != 0) {
+        sh->stats.io_errors++;
+        sh->sticky_data_loss = 1;
+        m->flags &= (uint16_t)~FL_GHOST_MAPPED;
+        m->flags |= FL_KNOWN_DIRTY;
+    }
     m->state = PG_RESIDENT_CLEAN;
     q_push(sh, Q_CLEAN_OLD, lp);
     if (++sh->resident_pages > sh->stats.peak_resident_pages)
         sh->stats.peak_resident_pages = sh->resident_pages;
+}
+
+/* Complete MOVE install-failure teardown: preserves resident tracking even when both unmap
+ * and UFFDIO_WRITEPROTECT failed (grc < 0) so mapped writable subpages are never orphaned. */
+static void ghost_finish_move_install_fail(tier_shard_t *sh, uint64_t lp, int mapped_unprotected) {
+    page_meta_t *m = &sh->meta[lp];
+    if (m->flags & FL_GHOST_MAPPED) {
+        ghost_transition_nonres_to_res_or_clear(sh, lp);
+        return;
+    }
+    if (mapped_unprotected) {
+        sh->sticky_data_loss = 1;
+        m->flags |= FL_KNOWN_DIRTY;
+        m->state = PG_RESIDENT_CLEAN;
+        q_push(sh, Q_CLEAN_OLD, lp);
+        if (++sh->resident_pages > sh->stats.peak_resident_pages)
+            sh->stats.peak_resident_pages = sh->resident_pages;
+        return;
+    }
+    m->state = PG_ON_SSD;
 }
 
 /* DS-Arena Major 1: Out-of-band aligned heap rescue list for slot-exhaustion dirty retention. */
@@ -882,6 +940,25 @@ static void shard_check_invariants(const tier_shard_t *sh) {
             if (!is_res) {
                 INV_CHECK(m->state == PG_STAGED_READY && m->q_id == Q_RESCUE, "I-ghost nonres state");
                 c_ghost_nonres++;
+            }
+            /* C1 invariant: every present 4 KiB subpage of a FL_GHOST_MAPPED folio MUST be WP-armed! */
+            if (sh->pagemap_fd >= 0) {
+                uint64_t pm[256];
+                const uint8_t *base_p = (const uint8_t *)page_addr_l(sh, p);
+                for (size_t off = 0; off < sh->page_size; ) {
+                    size_t chunk = sh->page_size - off;
+                    if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
+                    size_t n4k = chunk / 4096u;
+                    if (pagemap_read_range(sh->pagemap_fd, base_p + off, chunk, pm, n4k) != 0) break;
+                    for (size_t i = 0; i < n4k; i++) {
+                        if (pm[i] & PM_ENTRY_PRESENT) {
+                            INV_CHECK((pm[i] & PM_ENTRY_UFFD_WP) != 0,
+                                      "I-ghost writable subpage lp=%llu off=%zu pm=0x%llx",
+                                      (unsigned long long)p, off + i * 4096u, (unsigned long long)pm[i]);
+                        }
+                    }
+                    off += chunk;
+                }
             }
         }
     }
@@ -1530,31 +1607,32 @@ static uint32_t recover_reverse_move_rb_failed(tier_shard_t *sh, uint64_t base_l
             (void)uffd_wake_page(sh, lp);
             evicted++;
         } else {
-            /* Boundary folio straddling rb_bytes or fwd_bytes: WP arena half, stitch into
-             * sh->stitch_buf via pagemap, unmap both halves, VAES diff & persist! */
+            /* Boundary folio straddling rb_bytes or fwd_bytes: WP arena half BEFORE stitching,
+             * stitch into sh->stitch_buf via pagemap, unmap both halves, VAES diff & persist! */
             size_t rb_loc = (rb_bytes > f_lo) ? (rb_bytes - f_lo) : 0u;
             size_t fwd_loc = (fwd_bytes < f_hi) ? (fwd_bytes - f_lo) : ps;
-            (void)uffd_wp_page(sh, lp, 1);
-            int s_rc = stitch_split_folio(sh, sh->stitch_buf, (const uint8_t *)page_addr_l(sh, lp),
-                                          iobuf_ptr(sh, slot), ps, rb_loc, fwd_loc);
+            int wp_rc = uffd_wp_page(sh, lp, 1);
+            int wp_ok = (wp_rc == 0) || (range_any_mapped(sh, page_addr_l(sh, lp), ps) == 0);
+            int s_rc = wp_ok ? stitch_split_folio(sh, sh->stitch_buf, (const uint8_t *)page_addr_l(sh, lp),
+                                                  iobuf_ptr(sh, slot), ps, rb_loc, fwd_loc)
+                             : -EIO;
             int ua = unmap_range_verified(page_addr_l(sh, lp), ps, sh);
             int ue = unmap_range_verified(iobuf_ptr(sh, slot), ps, sh);
 
             if (s_rc < 0) {
-                /* Fable Minor 2 / DS-Arena A1: Never persist or clean-skip corrupt stitch_buf! */
+                /* Fable Minor 2 / DS-Arena A1 / C1: Never persist or clean-skip corrupt stitch_buf! */
                 sh->stats.io_errors++;
                 sh->sticky_data_loss = 1;
                 m->flags |= FL_KNOWN_DIRTY;
                 if (ue == 0) move_release_slot(sh, slot, 0, 0, 0);
                 else move_quarantine_slot(sh, slot, 0, 0);
-                if (ua == 0) {
+                int grc = (ua == 0) ? 0 : enter_ghost_wp_verified(sh, lp, 0);
+                if (grc == 0) {
                     q_remove(sh, lp);
                     sh->resident_pages--;
-                    m->flags &= (uint16_t)~FL_EBUSY_SEEN;
+                    m->flags &= (uint16_t)~(FL_EBUSY_SEEN | FL_GHOST_MAPPED);
                     m->state = PG_ON_SSD;
                     evicted++;
-                } else {
-                    m->flags |= FL_GHOST_MAPPED;
                 }
                 (void)uffd_wake_page(sh, lp);
                 continue;
@@ -1571,36 +1649,38 @@ static uint32_t recover_reverse_move_rb_failed(tier_shard_t *sh, uint64_t base_l
                 }
                 if (ue == 0) move_release_slot(sh, slot, 0, 0, 0);
                 else move_quarantine_slot(sh, slot, 0, 0);
-                if (ua == 0) {
+                int grc = (ua == 0) ? 0 : enter_ghost_wp_verified(sh, lp, 0);
+                if (grc == 0) {
                     q_remove(sh, lp);
                     sh->resident_pages--;
-                    m->flags &= (uint16_t)~FL_EBUSY_SEEN;
+                    m->flags &= (uint16_t)~(FL_EBUSY_SEEN | FL_GHOST_MAPPED);
                     m->state = PG_ON_SSD;
                     sh->stats.evictions_clean++;
                     evicted++;
-                } else {
-                    m->flags |= FL_GHOST_MAPPED;
+                } else if (grc < 0) {
+                    m->flags |= FL_KNOWN_DIRTY;
                 }
             } else {
                 int prc = persist_dirty_buf(sh, lp, sh->stitch_buf, !for_evict_all);
                 if (prc == 0) {
                     if (ue == 0) move_release_slot(sh, slot, 0, 0, 0);
                     else move_quarantine_slot(sh, slot, 0, 0);
-                    if (ua == 0) {
+                    int grc = (ua == 0) ? 0 : enter_ghost_wp_verified(sh, lp, 0);
+                    if (grc == 0) {
                         q_remove(sh, lp);
                         sh->resident_pages--;
-                        m->flags &= (uint16_t)~FL_EBUSY_SEEN;
+                        m->flags &= (uint16_t)~(FL_EBUSY_SEEN | FL_GHOST_MAPPED);
                         m->state = PG_ON_SSD;
                         sh->stats.evictions_dirty++;
                         evicted++;
-                    } else {
-                        m->flags |= FL_GHOST_MAPPED;
+                    } else if (grc < 0) {
+                        m->flags |= FL_KNOWN_DIRTY;
                     }
                 } else {
                     q_remove(sh, lp);
                     sh->resident_pages--;
                     m->flags &= (uint16_t)~FL_EBUSY_SEEN;
-                    if (ua != 0) ghost_mark_nonres(sh, lp);
+                    if (ua != 0) (void)enter_ghost_wp_verified(sh, lp, 1);
                     (void)retain_dirty_buf_in_rescue(sh, lp, sh->stitch_buf, slot, ue == 0, 0, 0);
                     evicted++;
                 }
@@ -1665,7 +1745,7 @@ static uint32_t evict_victim_wp_copy_fallback(tier_shard_t *sh, uint64_t lp, que
                 sh->resident_pages--;
                 m->flags &= (uint16_t)~(FL_EBUSY_SEEN | FL_DEMAND_WAITER | FL_IS_SENTINEL |
                                         FL_DEMAND_WRITE | FL_RESCUE_HEAP);
-                ghost_mark_nonres(sh, lp);
+                (void)enter_ghost_wp_verified(sh, lp, 1);
                 sh->rescue_slots_used++;
                 m->state = PG_STAGED_READY;
                 m->rd_slot = copy_slot;
@@ -1676,7 +1756,17 @@ static uint32_t evict_victim_wp_copy_fallback(tier_shard_t *sh, uint64_t lp, que
             }
             move_release_slot(sh, copy_slot, 1, 0, 0);
             m->flags &= (uint16_t)~FL_EBUSY_SEEN;
-            m->flags |= FL_GHOST_MAPPED;
+            int grc = enter_ghost_wp_verified(sh, lp, 0);
+            if (grc == 0) {
+                q_remove(sh, lp);
+                sh->resident_pages--;
+                m->state = PG_ON_SSD;
+                if (is_dirty) sh->stats.evictions_dirty++;
+                else sh->stats.evictions_clean++;
+                (void)uffd_wake_page(sh, lp);
+                return 1u;
+            }
+            if (grc < 0) m->flags |= FL_KNOWN_DIRTY;
             m->state = PG_RESIDENT_CLEAN;
             q_remove(sh, lp);
             q_push(sh, Q_CLEAN_OLD, lp);
@@ -1711,17 +1801,19 @@ static uint32_t evict_victim_wp_copy_fallback(tier_shard_t *sh, uint64_t lp, que
         return 0;
     }
     if (unmap_range_verified(page_addr_l(sh, lp), sh->page_size, sh) != 0) {
-        /* DS-Arena R4 Major: persist_dirty_buf() already stored the authoritative snapshot on
+        /* DS-Arena R4 Major / C1: persist_dirty_buf() already stored the authoritative snapshot on
          * NVMe or in L1.5 (if is_dirty), and unmap may have partially unmapped arena subpages.
-         * Keep WP armed, preserve any L1.5 durable copy, and mark FL_GHOST_MAPPED so no writer
-         * or zero-fill fault can corrupt the ghost folio before detach succeeds. */
+         * Keep WP armed via enter_ghost_wp_verified() and preserve any L1.5 durable copy. */
         m->flags &= (uint16_t)~FL_EBUSY_SEEN;
-        m->flags |= FL_GHOST_MAPPED;
-        m->state = PG_RESIDENT_CLEAN;
-        q_remove(sh, lp);
-        q_push(sh, Q_CLEAN_OLD, lp);
-        (void)uffd_wake_page(sh, lp);
-        return 0;
+        int grc = enter_ghost_wp_verified(sh, lp, 0);
+        if (grc != 0) {
+            if (grc < 0) m->flags |= FL_KNOWN_DIRTY;
+            m->state = PG_RESIDENT_CLEAN;
+            q_remove(sh, lp);
+            q_push(sh, Q_CLEAN_OLD, lp);
+            (void)uffd_wake_page(sh, lp);
+            return 0;
+        }
     }
     q_remove(sh, lp);
     sh->resident_pages--;
@@ -2106,13 +2198,13 @@ static void install_rescue_heap_move(tier_shard_t *sh, uint64_t lp) {
 
     if (crc == 1) {
         if (unmap_range_verified(page_addr_l(sh, lp), sh->page_size, sh) != 0) {
-            ghost_mark_nonres(sh, lp);
+            (void)enter_ghost_wp_verified(sh, lp, 1);
         } else {
             ghost_clear_nonres(sh, lp);
         }
     } else {
         sh->stats.io_errors++;
-        if (uf != 0) ghost_mark_nonres(sh, lp);
+        if (uf != 0) (void)enter_ghost_wp_verified(sh, lp, 1);
     }
     m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE);
     q_push(sh, Q_RESCUE, lp);
@@ -2219,8 +2311,9 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
     if (mrc == 1) { /* EEXIST: already mapped */
         if (m->state != PG_RESIDENT_CLEAN && m->state != PG_RESIDENT_DIRTY) {
             int ua = unmap_range_verified(page_addr_l(sh, lp), sh->page_size, sh);
+            int unprot = 0;
             if (ua == 0) ghost_clear_nonres(sh, lp);
-            else ghost_mark_nonres(sh, lp);
+            else if (enter_ghost_wp_verified(sh, lp, 1) < 0) unprot = 1;
             if (was_resc && (m->flags & FL_KNOWN_DIRTY)) {
                 if (persist_rescued_dirty(sh, lp, slot, 1) != 0) {
                     m->state = PG_STAGED_READY;
@@ -2236,7 +2329,7 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
             move_release_slot(sh, slot, 1, !was_resc, was_resc);
             m->rd_slot = -1;
             m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE | FL_RESCUE_SLOT);
-            ghost_transition_nonres_to_res_or_clear(sh, lp);
+            ghost_finish_move_install_fail(sh, lp, unprot);
         } else {
             move_release_slot(sh, slot, 1, !was_resc, was_resc);
             m->rd_slot = -1;
@@ -2248,7 +2341,8 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
 
     sh->stats.io_errors++;
     if (!rb_failed) {
-        if (copy_unmap_failed) ghost_mark_nonres(sh, lp);
+        int unprot = 0;
+        if (copy_unmap_failed && enter_ghost_wp_verified(sh, lp, 1) < 0) unprot = 1;
         if (was_resc && (m->flags & FL_KNOWN_DIRTY)) {
             if (persist_rescued_dirty(sh, lp, slot, 1) != 0) {
                 /* M6: Retain dirty copy in Q_RESCUE! */
@@ -2264,22 +2358,23 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
         move_release_slot(sh, slot, 1, !was_resc, was_resc);
         m->rd_slot = -1;
         m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE | FL_RESCUE_SLOT);
-        ghost_transition_nonres_to_res_or_clear(sh, lp);
+        ghost_finish_move_install_fail(sh, lp, unprot);
         if (had_w) (void)uffd_wake_page(sh, lp);
         return;
     }
 
-    /* B3 / F7 / Fable Minor 2: Rollback failed on forward install! WP arena half BEFORE stitching,
-     * then stitch [rb_bytes, fwd_bytes) from arena + complement from iobuf via pagemap.
-     * On stitch error, never persist corrupt stitch_buf: fail closed with sticky_data_loss = 1! */
+    /* B3 / F7 / Fable Minor 2 / C1: Rollback failed on forward install! Unconditionally arm WP
+     * BEFORE stitching or unmapping (even when need_save == 0, e.g. dirty L1.5 promotions),
+     * then stitch if needed and gate FL_GHOST_MAPPED through enter_ghost_wp_verified()! */
+    int wp_rc = uffd_wp_page(sh, lp, 1);
     int need_save = (was_resc || (m->flags & FL_KNOWN_DIRTY)) &&
                     (!sh->l15 || !l15_zpool_contains(sh->l15, lp));
     int stitch_err = 0;
     if (need_save) {
-        (void)uffd_wp_page(sh, lp, 1);
-        if (stitch_split_folio(sh, sh->stitch_buf, iobuf_ptr(sh, slot),
-                               (const uint8_t *)page_addr_l(sh, lp),
-                               sh->page_size, rb_bytes, fwd_bytes) < 0) {
+        int wp_ok = (wp_rc == 0) || (range_any_mapped(sh, page_addr_l(sh, lp), sh->page_size) == 0);
+        if (!wp_ok || stitch_split_folio(sh, sh->stitch_buf, iobuf_ptr(sh, slot),
+                                         (const uint8_t *)page_addr_l(sh, lp),
+                                         sh->page_size, rb_bytes, fwd_bytes) < 0) {
             sh->stats.io_errors++;
             sh->sticky_data_loss = 1;
             m->flags |= FL_KNOWN_DIRTY;
@@ -2288,8 +2383,9 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
     }
     int ua = unmap_range_verified(page_addr_l(sh, lp), sh->page_size, sh);
     int ue = unmap_range_verified(iobuf_ptr(sh, slot), sh->page_size, sh);
+    int unprot = 0;
     if (ua == 0) ghost_clear_nonres(sh, lp);
-    else ghost_mark_nonres(sh, lp);
+    else if (enter_ghost_wp_verified(sh, lp, 1) < 0) unprot = 1;
 
     if (need_save && !stitch_err) {
         if (persist_dirty_buf(sh, lp, sh->stitch_buf, 1) != 0) {
@@ -2302,7 +2398,7 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
     else move_quarantine_slot(sh, slot, !was_resc, was_resc);
     m->rd_slot = -1;
     m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE | FL_RESCUE_SLOT);
-    ghost_transition_nonres_to_res_or_clear(sh, lp);
+    ghost_finish_move_install_fail(sh, lp, unprot);
     if (had_w) (void)uffd_wake_page(sh, lp);
 }
 
@@ -2384,16 +2480,17 @@ static void process_ready_installs_move(tier_shard_t *sh) {
                         int sl = s0 + (int)i;
                         page_meta_t *mi = &sh->meta[lp];
                         size_t f_lo = (size_t)i * ps, f_hi = f_lo + ps;
+                        int wp_rc = uffd_wp_page(sh, lp, 1);
                         int need_save = ((mi->flags & FL_KNOWN_DIRTY) != 0) &&
                                         (!sh->l15 || !l15_zpool_contains(sh->l15, lp));
                         int stitch_err = 0;
                         if (need_save) {
                             size_t rb_loc = (rb_bytes > f_lo) ? ((rb_bytes < f_hi) ? (rb_bytes - f_lo) : ps) : 0u;
                             size_t fwd_loc = (fwd_bytes > f_lo) ? ((fwd_bytes < f_hi) ? (fwd_bytes - f_lo) : ps) : 0u;
-                            (void)uffd_wp_page(sh, lp, 1);
-                            if (stitch_split_folio(sh, sh->stitch_buf, iobuf_ptr(sh, sl),
-                                                   (const uint8_t *)page_addr_l(sh, lp),
-                                                   ps, rb_loc, fwd_loc) < 0) {
+                            int wp_ok = (wp_rc == 0) || (range_any_mapped(sh, page_addr_l(sh, lp), ps) == 0);
+                            if (!wp_ok || stitch_split_folio(sh, sh->stitch_buf, iobuf_ptr(sh, sl),
+                                                             (const uint8_t *)page_addr_l(sh, lp),
+                                                             ps, rb_loc, fwd_loc) < 0) {
                                 sh->stats.io_errors++;
                                 sh->sticky_data_loss = 1;
                                 mi->flags |= FL_KNOWN_DIRTY;
@@ -2402,8 +2499,9 @@ static void process_ready_installs_move(tier_shard_t *sh) {
                         }
                         int ua = unmap_range_verified(page_addr_l(sh, lp), ps, sh);
                         int ue = unmap_range_verified(iobuf_ptr(sh, sl), ps, sh);
+                        int unprot = 0;
                         if (ua == 0) ghost_clear_nonres(sh, lp);
-                        else ghost_mark_nonres(sh, lp);
+                        else if (enter_ghost_wp_verified(sh, lp, 1) < 0) unprot = 1;
                         if (need_save && !stitch_err && persist_dirty_buf(sh, lp, sh->stitch_buf, 1) != 0) {
                             (void)retain_dirty_buf_in_rescue(sh, lp, sh->stitch_buf, sl, ue == 0,
                                                              !resc_flags[i], resc_flags[i]);
@@ -2414,7 +2512,7 @@ static void process_ready_installs_move(tier_shard_t *sh) {
                         else move_quarantine_slot(sh, sl, !resc_flags[i], resc_flags[i]);
                         mi->rd_slot = -1;
                         mi->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE | FL_RESCUE_SLOT);
-                        ghost_transition_nonres_to_res_or_clear(sh, lp);
+                        ghost_finish_move_install_fail(sh, lp, unprot);
                         if (waiters[i]) (void)uffd_wake_page(sh, lp);
                     }
                 }
@@ -3124,7 +3222,12 @@ static void handle_wp_move(tier_shard_t *sh, uint64_t lp) {
         return;
     }
     if (m->state == PG_RESIDENT_CLEAN || m->state == PG_RESIDENT_DIRTY) {
-        (void)uffd_wp_page(sh, lp, 0);
+        /* M2 (CE-5 MOVE sibling): never strand writer on transient UFFDIO_WRITEPROTECT(0) failure! */
+        if (uffd_wp_page(sh, lp, 0) != 0) {
+            sh->stats.io_errors++;
+            sched_yield();
+            (void)uffd_wake_page(sh, lp);
+        }
         return;
     }
     /* Non-resident WP fault (mirror handle_wp_copy): unmap any stale mapping before waking! */
@@ -3370,6 +3473,17 @@ static int start_writeback_copy(tier_shard_t *sh, uint64_t lp, int for_evict) {
     }
     if (wb_slot < 0) return -EAGAIN;
     int rc = uffd_wp_page(sh, lp, 1);
+    /* M1 (Linux 7.0 UFFDIO_WRITEPROTECT returns 0 on pte_none holes): detach whole-folio hole
+     * cleanly back to PG_ON_SSD instead of snapshotting 64 KiB of zeros over committed SSD data! */
+    if ((rc == 0 || rc == -ENOENT) && range_any_mapped(sh, page_addr_l(sh, lp), sh->page_size) == 0) {
+        io_engine_free_buf(sh->io, wb_slot);
+        q_remove(sh, lp);
+        sh->resident_pages--;
+        m->flags &= (uint16_t)~(FL_WP_STUCK | FL_WP_PROBE | FL_GHOST_MAPPED | FL_KNOWN_DIRTY);
+        m->state = PG_ON_SSD;
+        sh->stats.evictions_clean++;
+        return 0;
+    }
     if (rc != 0) { io_engine_free_buf(sh->io, wb_slot); return rc; }
     if (snapshot_arena_folio_safe(sh, io_engine_buf_ptr(sh->io, wb_slot),
                                   (const uint8_t *)page_addr_l(sh, lp), sh->page_size) != 0) {
@@ -3409,9 +3523,27 @@ static int evict_clean_one_copy(tier_shard_t *sh, queue_id_t qid, uint64_t prot)
             sh->stats.evictions_clean++;
             return 1;
         }
-        /* DS-Arena R4: partial/unverified unmap -> mark FL_GHOST_MAPPED so demand faults never zero-fill! */
-        sh->meta[lp].flags |= FL_GHOST_MAPPED;
-        q_remove(sh, lp); q_push(sh, qid, lp);
+        /* DS-Arena R4 / C1: partial/unverified unmap -> verify WP before FL_GHOST_MAPPED! */
+        int grc = enter_ghost_wp_verified(sh, lp, 0);
+        if (grc == 0) {
+            q_remove(sh, lp);
+            if (sh->meta[lp].flags & FL_WP_PROBE) {
+                wp_probe_update(sh, sh->meta[lp].last_tid, 0);
+                predictor_note_hit(sh->pred, sh->meta[lp].last_tid, local_to_global(sh, lp), 0);
+            }
+            sh->meta[lp].state = PG_ON_SSD;
+            sh->meta[lp].flags &= (uint16_t)~(FL_WP_PROBE | FL_GHOST_MAPPED);
+            sh->resident_pages--;
+            sh->stats.evictions_clean++;
+            return 1;
+        }
+        q_remove(sh, lp);
+        if (grc < 0) {
+            sh->meta[lp].state = PG_RESIDENT_DIRTY;
+            q_push(sh, Q_DIRTY, lp);
+        } else {
+            q_push(sh, qid, lp);
+        }
     }
     return 0;
 }
@@ -3516,19 +3648,25 @@ static void install_page_copy(tier_shard_t *sh, uint64_t lp, int from_prefetch) 
     if (rc == 0) {
         m->flags &= (uint16_t)~FL_GHOST_MAPPED;
         if (want_dirty) { m->state = PG_RESIDENT_DIRTY; q_push(sh, Q_DIRTY, lp); }
-        else { m->state = PG_RESIDENT_CLEAN; if (is_probe) m->flags |= FL_WP_PROBE; q_push(sh, from_prefetch ? Q_CLEAN_GUARD : Q_CLEAN_OLD, lp); }
+        else { m->state = PG_RESIDENT_CLEAN; if (is_probe) m->flags |= FL_WP_PROBE; q_push(sh, from_prefetch ? Q_CLEAN_OLD : Q_CLEAN_GUARD, lp); }
         if (++sh->resident_pages > sh->stats.peak_resident_pages) sh->stats.peak_resident_pages = sh->resident_pages;
         if (had_w) (void)uffd_wake_page(sh, lp);
     } else if (rc == 1) {
         if (m->state < PG_RESIDENT_CLEAN) {
             int ua = unmap_range_verified(page_addr_l(sh, lp), sh->page_size, sh);
-            if (ua == 0) {
+            int grc = (ua == 0) ? 0 : enter_ghost_wp_verified(sh, lp, 0);
+            if (grc == 0) {
                 m->state = PG_ON_SSD;
-            } else {
-                /* M3: Never claim PG_ON_SSD while ghost pages remain mapped! */
+            } else if (grc > 0) {
+                /* M3 / C1: WP-verified ghost page tracked under budget! */
                 m->state = PG_RESIDENT_CLEAN;
-                m->flags |= FL_GHOST_MAPPED;
                 q_push(sh, Q_CLEAN_OLD, lp);
+                if (++sh->resident_pages > sh->stats.peak_resident_pages)
+                    sh->stats.peak_resident_pages = sh->resident_pages;
+            } else {
+                /* C1 fail-closed: both unmap and WP failed; keep resident dirty + sticky_data_loss. */
+                m->state = PG_RESIDENT_DIRTY;
+                q_push(sh, Q_DIRTY, lp);
                 if (++sh->resident_pages > sh->stats.peak_resident_pages)
                     sh->stats.peak_resident_pages = sh->resident_pages;
             }
@@ -3537,12 +3675,21 @@ static void install_page_copy(tier_shard_t *sh, uint64_t lp, int from_prefetch) 
     } else {
         sh->stats.io_errors++;
         if (unmap_failed) {
-            /* M3: Partial copy rollback madvise failed; track ghost page under budget! */
-            m->state = PG_RESIDENT_CLEAN;
-            m->flags |= FL_GHOST_MAPPED;
-            q_push(sh, Q_CLEAN_OLD, lp);
-            if (++sh->resident_pages > sh->stats.peak_resident_pages)
-                sh->stats.peak_resident_pages = sh->resident_pages;
+            /* M3 / C1: Partial copy rollback madvise failed; arm WP before FL_GHOST_MAPPED! */
+            int grc = enter_ghost_wp_verified(sh, lp, 0);
+            if (grc == 0) {
+                m->state = PG_ON_SSD;
+            } else if (grc > 0) {
+                m->state = PG_RESIDENT_CLEAN;
+                q_push(sh, Q_CLEAN_OLD, lp);
+                if (++sh->resident_pages > sh->stats.peak_resident_pages)
+                    sh->stats.peak_resident_pages = sh->resident_pages;
+            } else {
+                m->state = PG_RESIDENT_DIRTY;
+                q_push(sh, Q_DIRTY, lp);
+                if (++sh->resident_pages > sh->stats.peak_resident_pages)
+                    sh->stats.peak_resident_pages = sh->resident_pages;
+            }
         } else {
             m->state = PG_ON_SSD;
         }
@@ -3645,19 +3792,32 @@ static void handle_missing_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                 (void)uffd_wake_page(sh, lp);
                 return;
             }
-            if ((m->state == PG_RESIDENT_CLEAN || m->state == PG_RESIDENT_DIRTY) &&
-                range_any_mapped(sh, page_addr_l(sh, lp), sh->page_size) == 0) {
+            if (range_any_mapped(sh, page_addr_l(sh, lp), sh->page_size) == 0) {
+                /* M1 (2A) & M5: Whole-folio hole across ANY resident state. Only detach immediately
+                 * when no writeback CQE is in flight; otherwise convert to PG_EVICTING_DIRTY and
+                 * let drain_cqes_copy() detach cleanly and wake this waiter when the CQE completes! */
+                if (!(m->flags & FL_WB_IN_FLIGHT)) {
+                    q_remove(sh, lp);
+                    sh->resident_pages--;
+                    m->flags &= (uint16_t)~(FL_WP_STUCK | FL_WP_PROBE | FL_GHOST_MAPPED | FL_KNOWN_DIRTY);
+                    m->state = PG_ON_SSD;
+                    continue;
+                }
                 q_remove(sh, lp);
-                sh->resident_pages--;
-                m->state = PG_ON_SSD;
-                continue;
+                m->state = PG_EVICTING_DIRTY;
+                m->flags |= (uint16_t)(FL_DEMAND_WAITER | (is_w ? FL_DEMAND_WRITE : 0));
+                m->last_tid = tid;
+                return;
             }
-            /* DS-Arena Major 2 / M-1 / A2 / Fable R4 Minor 1: Partial 4 KiB hole in resident COPY folio ->
-             * zero-fill ONLY pte_none subpages (preserving present & swapped siblings). When the folio was
-             * PG_RESIDENT_CLEAN (not in-flight WB), promote to PG_RESIDENT_DIRTY so the observed zeros
-             * persist across later eviction even if the reader never writes. */
+            /* DS-Arena Major 2 / M-1 / A2 / BUG-arch-2: Partial 4 KiB hole in resident COPY folio ->
+             * zero-fill ONLY pte_none subpages (preserving present & swapped siblings). Promote
+             * PG_RESIDENT_CLEAN, PG_CLEANING, and PG_EVICTING_DIRTY to PG_RESIDENT_DIRTY so
+             * observed zeros persist across subsequent eviction and aren't resurrected by an
+             * in-flight proactive writeback. */
             uint8_t *pg_ptr = (uint8_t *)page_addr_l(sh, lp);
-            int promote_dirty = (m->state == PG_RESIDENT_CLEAN);
+            int promote_dirty = (m->state == PG_RESIDENT_CLEAN ||
+                                 m->state == PG_CLEANING ||
+                                 m->state == PG_EVICTING_DIRTY);
             int arm_wp = (!promote_dirty && m->state != PG_RESIDENT_DIRTY);
             uint64_t pm[256];
             int copy_err = 0, filled_any = 0;
@@ -3690,6 +3850,8 @@ static void handle_missing_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                 off += chunk;
             }
             if (promote_dirty && filled_any) {
+                if (m->state == PG_CLEANING || m->state == PG_EVICTING_DIRTY)
+                    sh->stats.evictions_cancelled++;
                 q_remove(sh, lp);
                 m->state = PG_RESIDENT_DIRTY;
                 m->flags &= (uint16_t)~FL_WP_PROBE;
@@ -3756,6 +3918,22 @@ static void handle_wp_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid) {
         return;
     }
     if (m->state >= PG_RESIDENT_CLEAN) {
+        /* M1: On Linux 7.0 UFFDIO_WRITEPROTECT(0) returns 0 on pte_none holes -> check pagemap! */
+        if (range_any_mapped(sh, page_addr_l(sh, lp), sh->page_size) == 0) {
+            if (!(m->flags & FL_WB_IN_FLIGHT)) {
+                q_remove(sh, lp);
+                sh->resident_pages--;
+                m->flags &= (uint16_t)~(FL_WP_STUCK | FL_WP_PROBE | FL_GHOST_MAPPED | FL_KNOWN_DIRTY);
+                m->state = PG_ON_SSD;
+                (void)uffd_wake_page(sh, lp);
+            } else {
+                q_remove(sh, lp);
+                m->state = PG_EVICTING_DIRTY;
+                m->flags |= (uint16_t)(FL_DEMAND_WAITER | FL_DEMAND_WRITE);
+                m->last_tid = tid;
+            }
+            return;
+        }
         int was_ev = (m->state == PG_EVICTING_DIRTY || m->state == PG_CLEANING);
         int rc = uffd_wp_page(sh, lp, 0);
         for (int t = 0; rc != 0 && rc != -ENOENT && t < 3; t++) {
@@ -3806,13 +3984,21 @@ static void drain_cqes_copy(tier_shard_t *sh) {
         if (tag & TAG_WRITE_BIT) {
             sh->stats.ssd_writes++;
             if (m->wb_slot >= 0) { io_engine_free_buf(sh->io, m->wb_slot); m->wb_slot = -1; }
-            m->flags &= (uint16_t)~FL_WB_IN_FLIGHT;
+            int had_w = (m->flags & FL_DEMAND_WAITER) != 0;
+            m->flags &= (uint16_t)~(FL_WB_IN_FLIGHT | FL_DEMAND_WAITER | FL_DEMAND_WRITE);
             if (sh->wb_in_flight_count > 0) sh->wb_in_flight_count--;
             if (!ok) {
                 sh->stats.io_errors++;
                 if (m->state == PG_EVICTING_DIRTY || m->state == PG_CLEANING) {
-                    q_remove(sh, lp); m->state = PG_RESIDENT_DIRTY; q_push(sh, Q_DIRTY, lp);
-                    if (uffd_wp_page(sh, lp, 0) != 0) { sh->stats.io_errors++; m->flags |= FL_WP_STUCK; }
+                    if (range_any_mapped(sh, page_addr_l(sh, lp), sh->page_size) == 0) {
+                        q_remove(sh, lp);
+                        sh->resident_pages--;
+                        m->flags &= (uint16_t)~(FL_GHOST_MAPPED | FL_WP_STUCK | FL_WP_PROBE);
+                        m->state = PG_ON_SSD;
+                    } else {
+                        q_remove(sh, lp); m->state = PG_RESIDENT_DIRTY; q_push(sh, Q_DIRTY, lp);
+                        if (uffd_wp_page(sh, lp, 0) != 0) { sh->stats.io_errors++; m->flags |= FL_WP_STUCK; }
+                    }
                 }
             } else if (m->state == PG_CLEANING) {
                 q_remove(sh, lp); m->state = PG_RESIDENT_CLEAN; q_push(sh, Q_CLEAN_OLD, lp);
@@ -3823,11 +4009,22 @@ static void drain_cqes_copy(tier_shard_t *sh) {
                     sh->resident_pages--;
                     sh->stats.evictions_dirty++;
                 } else {
-                    m->state = PG_RESIDENT_CLEAN;
-                    m->flags |= FL_GHOST_MAPPED;
-                    q_push(sh, Q_CLEAN_OLD, lp);
+                    int grc = enter_ghost_wp_verified(sh, lp, 0);
+                    if (grc == 0) {
+                        m->state = PG_ON_SSD;
+                        m->flags &= (uint16_t)~(FL_GHOST_MAPPED | FL_WP_STUCK | FL_WP_PROBE);
+                        sh->resident_pages--;
+                        sh->stats.evictions_dirty++;
+                    } else if (grc > 0) {
+                        m->state = PG_RESIDENT_CLEAN;
+                        q_push(sh, Q_CLEAN_OLD, lp);
+                    } else {
+                        m->state = PG_RESIDENT_DIRTY;
+                        q_push(sh, Q_DIRTY, lp);
+                    }
                 }
             }
+            if (had_w) (void)uffd_wake_page(sh, lp);
         } else {
             sh->stats.ssd_reads++;
             if (sh->fetching_count > 0) sh->fetching_count--;
@@ -4154,15 +4351,10 @@ static int shard_create(const tier_arena_config_t *cfg,
     if (qd > POOL_BM_MAX / 2u) qd = POOL_BM_MAX / 2u;
     int use_move = (sh->engine == TIER_ENGINE_MOVE);
 
-    if ((rc = io_engine_open_striped(paths, num_files, parent->num_pages, parent->page_size,
-                                     qd, sh->unlink_on_close,
-                                     /*enable_defer_taskrun=*/use_move,
-                                     /*alloc_internal_pool=*/!use_move, &sh->io)) != 0) {
-        err = rc;
-        goto fail;
-    }
-    if (sid == 0 && cfg->materialize_pattern &&
-        (rc = io_engine_materialize_pattern(sh->io, cfg->init_pattern_seed)) != 0) {
+    if ((rc = io_engine_open_striped_deferred(paths, num_files, parent->num_pages, parent->page_size,
+                                              qd,
+                                              /*enable_defer_taskrun=*/use_move,
+                                              /*alloc_internal_pool=*/!use_move, &sh->io)) != 0) {
         err = rc;
         goto fail;
     }
@@ -4288,14 +4480,19 @@ static int shard_create(const tier_arena_config_t *cfg,
     }
 
     if ((sh->cmd_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) < 0) { err = -errno; goto fail; }
-    int prc = pthread_create(&sh->mgr_thread, NULL, use_move ? manager_loop_move : manager_loop_copy, sh);
-    if (prc != 0) { err = -prc; goto fail; }
-    sh->mgr_started = 1;
     *out_sh = sh;
     return 0;
 fail:
     shard_destroy(sh);
     return err;
+}
+
+static int shard_start_thread(tier_shard_t *sh) {
+    int use_move = (sh->engine == TIER_ENGINE_MOVE);
+    int prc = pthread_create(&sh->mgr_thread, NULL, use_move ? manager_loop_move : manager_loop_copy, sh);
+    if (prc != 0) return -prc;
+    sh->mgr_started = 1;
+    return 0;
 }
 
 /* ============================================================================
@@ -4428,6 +4625,12 @@ int tier_arena_create(const tier_arena_config_t *cfg, tier_arena_t **out_arena) 
         }
         if (!gave) break;
     }
+    /* M3: Transactional two-phase initialization across all K shards:
+     * 1) Open/allocate all shard engines, predictors, metadata, and UFFD descriptors first
+     *    (leaving pre-existing files untouched and newly created files marked for cleanup).
+     * 2) Size/materialize backing files and start manager threads ONLY after all K shards pass.
+     * 3) Commit final close-time unlink policy last, so failed init never deletes pre-existing
+     *    user files AND never leaks newly created multi-GiB files! */
     for (uint32_t s = 0; s < K; s++) {
         int rc = shard_create(cfg, a, s, paths, num_files, sb[s], &a->shards[s]);
         if (rc != 0 || a->shards[s] == NULL) {
@@ -4436,6 +4639,24 @@ int tier_arena_create(const tier_arena_config_t *cfg, tier_arena_t **out_arena) 
             return fail_rc;
         }
     }
+    {
+        int crc = io_engine_commit_backing(a->shards[0]->io, cfg->unlink_on_close);
+        if (crc == 0 && cfg->materialize_pattern) {
+            crc = io_engine_materialize_pattern(a->shards[0]->io, cfg->init_pattern_seed);
+        }
+        if (crc != 0) {
+            tier_arena_destroy(a);
+            return crc;
+        }
+    }
+    for (uint32_t s = 0; s < K; s++) {
+        int crc = shard_start_thread(a->shards[s]);
+        if (crc != 0) {
+            tier_arena_destroy(a);
+            return crc;
+        }
+    }
+    io_engine_set_unlink_on_close(a->shards[0]->io, cfg->unlink_on_close);
     atomic_store_explicit(&a->shards_ready, 1, memory_order_release);
 
     *out_arena = a;

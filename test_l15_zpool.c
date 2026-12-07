@@ -413,6 +413,220 @@ static void test_m10_m5_drain_and_counters(void) {
     l15_zpool_destroy(p);
 }
 
+static uint32_t test_hash_page_mirror(uint64_t pg, uint32_t mask) {
+    uint64_t x = pg + 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (uint32_t)x & mask;
+}
+
+static void test_small_256k_pool(void) {
+    /* M4: 256 KiB pool for 64 KiB folios (matches FI-20a: 4 x 64 KiB) MUST succeed,
+     * respect strict budget <= 256 KiB, and store/evict dirty folios cleanly with 2 segments. */
+    const size_t cap = 256 * 1024;
+    l15_zpool_t *p = NULL;
+    int rc = l15_zpool_create(65536, cap, &p);
+    CHECK(rc == 0 && p != NULL, "M4: 256 KiB / 64 KiB create failed rc=%d", rc);
+    if (rc != 0 || !p) return;
+
+    l15_zpool_stats_t st;
+    l15_zpool_get_stats(p, &st);
+    CHECK(st.total_dram_bytes <= cap, "M4: total_dram %" PRIu64 " > %zu", st.total_dram_bytes, cap);
+    CHECK(st.data_capacity_bytes >= 2u * 52480u,
+          "M4: data_capacity_bytes %" PRIu64 " too small for 2 minimal segments", st.data_capacity_bytes);
+
+    const uint64_t N = 24;
+    uint8_t *truth = calloc(N, 65536);
+    uint8_t *disk = calloc(N, 65536);
+    uint8_t *tmp = aligned_alloc(4096, 65536);
+    CHECK(truth && disk && tmp, "alloc failed");
+
+    oracle_ctx_t oct = {.disk = disk, .num_pages = N, .fail_after = -1, .dirty_flushes = 0, .clean_evicts = 0};
+    for (uint64_t pg = 0; pg < N; pg++) {
+        gen_realistic_3x_page(tmp, 65536, pg, 1);
+        memcpy(truth + pg * 65536u, tmp, 65536u);
+        int prc = l15_zpool_put(p, pg, tmp, 1, oracle_evict_cb, &oct);
+        CHECK(prc == L15_OK, "M4: 256 KiB pool put pg=%" PRIu64 " failed rc=%d", pg, prc);
+    }
+
+    l15_zpool_get_stats(p, &st);
+    CHECK(st.puts_admitted == N, "M4: expected %" PRIu64 " puts_admitted, got %" PRIu64, N, st.puts_admitted);
+    CHECK(st.evictions_dirty > 0 && st.live_entries > 0,
+          "M4: expected 2-seg wrap eviction (evicts=%" PRIu64 ", live=%" PRIu64 ")",
+          st.evictions_dirty, st.live_entries);
+
+    while (l15_zpool_drain_oldest(p, oracle_evict_cb, &oct) == 1) {
+    }
+    for (uint64_t pg = 0; pg < N; pg++) {
+        CHECK(memcmp(disk + pg * 65536u, truth + pg * 65536u, 65536) == 0,
+              "M4: 256 KiB pool lost/corrupted dirty pg=%" PRIu64, pg);
+    }
+    l15_zpool_destroy(p);
+
+    /* Budgets too small to hold 2 minimal segments MUST still fail cleanly with -EINVAL & NULL. */
+    p = (l15_zpool_t *)(uintptr_t)0xdeadbeefULL;
+    CHECK(l15_zpool_create(65536, 192 * 1024, &p) == -EINVAL && p == NULL,
+          "M4: 192 KiB / 64 KiB should fail with -EINVAL");
+    p = (l15_zpool_t *)(uintptr_t)0xdeadbeefULL;
+    CHECK(l15_zpool_create(4096, 16 * 1024, &p) == -EINVAL && p == NULL,
+          "M4: 16 KiB / 4 KiB should fail with -EINVAL");
+
+    free(truth);
+    free(disk);
+    free(tmp);
+}
+
+typedef struct {
+    l15_zpool_t *pool;
+    uint64_t target_pg;
+    uint64_t sibling_pg;
+    uint8_t dummy_page[4096];
+    uint8_t read_buf[4096];
+    int saw_cb;
+    int rc_remove;
+    int rc_get_rem;
+    int rc_put;
+    int rc_pop;
+    int rc_drain;
+    int rc_get_ro;
+    int contains_sib;
+    int fail_cb;
+} reent_ctx_t;
+
+static int reentrant_test_cb(uint64_t page_idx, int is_dirty, const void *raw_page, void *ctx) {
+    reent_ctx_t *r = (reent_ctx_t *)ctx;
+    (void)is_dirty;
+    (void)raw_page;
+    if (r->fail_cb) return -EIO;
+    if (page_idx == r->target_pg && !r->saw_cb) {
+        r->saw_cb = 1;
+        r->rc_remove = l15_zpool_remove(r->pool, r->target_pg);
+        r->rc_get_rem = l15_zpool_get(r->pool, r->target_pg, r->read_buf, NULL, 1);
+        r->rc_put = l15_zpool_put(r->pool, 999999ULL, r->dummy_page, 0, NULL, NULL);
+        uint64_t popped = 0;
+        r->rc_pop = l15_zpool_pop_oldest(r->pool, &popped, NULL, r->read_buf);
+        r->rc_drain = l15_zpool_drain_oldest(r->pool, reentrant_test_cb, r);
+        /* Re-entrant destroy must be a safe no-op (zero UAF). */
+        l15_zpool_destroy(r->pool);
+        /* Read-only queries remain allowed inside callback. */
+        r->contains_sib = l15_zpool_contains(r->pool, r->sibling_pg);
+        r->rc_get_ro = l15_zpool_get(r->pool, r->sibling_pg, r->read_buf, NULL, 0);
+    }
+    return 0;
+}
+
+static void test_reentrant_evict_cb_safety(void) {
+    /* M10 / BUG-subsys-1: Re-entrant mutation inside on_evict MUST return -EBUSY and NEVER
+     * drop colliding dirty siblings (both in drain_oldest AND in put -> reclaim_segment). */
+    l15_zpool_t *p = NULL;
+    CHECK(l15_zpool_create(4096, 65536, &p) == 0 && p != NULL, "reent create failed");
+
+    uint64_t k[4] = {0};
+    int found = 0;
+    for (uint64_t cand = 1; cand < 1000000 && found < 4; cand++) {
+        if (test_hash_page_mirror(cand, 255u) == 10u) k[found++] = cand;
+    }
+    CHECK(found == 4, "failed to find 4 colliding keys");
+
+    uint8_t p1[4096], p2[4096], out[4096];
+    memset(p1, 0xBB, sizeof(p1));
+    memset(p2, 0xCC, sizeof(p2));
+
+    /* Case 1: drain_oldest re-entrancy with hash-colliding dirty sibling k[2]. */
+    CHECK(l15_zpool_put(p, k[1], p1, 1, NULL, NULL) == L15_OK, "put k[1] failed");
+    CHECK(l15_zpool_put(p, k[2], p2, 1, NULL, NULL) == L15_OK, "put k[2] failed");
+
+    reent_ctx_t rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.pool = p;
+    rctx.target_pg = k[1];
+    rctx.sibling_pg = k[2];
+    memset(rctx.dummy_page, 0x55, sizeof(rctx.dummy_page));
+
+    /* First verify failing callback clears in_evict_cb cleanly! */
+    rctx.fail_cb = 1;
+    CHECK(l15_zpool_drain_oldest(p, reentrant_test_cb, &rctx) == -EIO, "failing cb expected -EIO");
+    CHECK(l15_zpool_contains(p, k[1]) == 1 && l15_zpool_contains(p, k[2]) == 1,
+          "entries lost after failing cb");
+
+    /* Now run re-entrancy probe during drain_oldest! */
+    rctx.fail_cb = 0;
+    CHECK(l15_zpool_drain_oldest(p, reentrant_test_cb, &rctx) == 1, "drain_oldest failed");
+    CHECK(rctx.saw_cb == 1, "reentrant_test_cb never saw target_pg");
+    CHECK(rctx.rc_remove == -EBUSY, "re-entrant remove expected -EBUSY, got %d", rctx.rc_remove);
+    CHECK(rctx.rc_get_rem == -EBUSY, "re-entrant get(remove=1) expected -EBUSY, got %d", rctx.rc_get_rem);
+    CHECK(rctx.rc_put == -EBUSY, "re-entrant put expected -EBUSY, got %d", rctx.rc_put);
+    CHECK(rctx.rc_pop == -EBUSY, "re-entrant pop_oldest expected -EBUSY, got %d", rctx.rc_pop);
+    CHECK(rctx.rc_drain == -EBUSY, "re-entrant drain_oldest expected -EBUSY, got %d", rctx.rc_drain);
+    CHECK(rctx.contains_sib == 1 && rctx.rc_get_ro == L15_OK && memcmp(rctx.read_buf, p2, 4096) == 0,
+          "read-only queries inside callback failed");
+
+    int sib_dirty = -1;
+    CHECK(l15_zpool_contains(p, k[1]) == 0, "evicted k[1] still present");
+    CHECK(l15_zpool_contains(p, k[2]) == 1, "BUG-subsys-1: innocent dirty sibling k[2] dropped!");
+    CHECK(l15_zpool_get(p, k[2], out, &sib_dirty, 0) == L15_OK && sib_dirty == 1 &&
+          memcmp(out, p2, 4096) == 0,
+          "innocent dirty sibling k[2] corrupted!");
+    l15_zpool_destroy(p);
+
+    /* Case 2: reclaim_segment (via l15_zpool_put pressure) re-entrancy guard. */
+    CHECK(l15_zpool_create(4096, 65536, &p) == 0 && p != NULL, "reent case2 create failed");
+    CHECK(l15_zpool_put(p, k[0], p1, 1, NULL, NULL) == L15_OK, "put k[0] failed");
+    /* Put k[3] later into a later segment after filling segment 0 so k[3] is NOT in victim seg 0! */
+    uint8_t fill[4096];
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.pool = p;
+    rctx.target_pg = k[0];
+    rctx.sibling_pg = k[3];
+    memset(rctx.dummy_page, 0x55, sizeof(rctx.dummy_page));
+
+    /* Fill past segment 0 (~12 KiB) using ~2.5 KiB compressed pages so head_seg advances to seg 1
+     * BEFORE inserting k[3], guaranteeing k[3] is NOT in victim segment 0! */
+    uint64_t rng = 0x123456789ULL;
+    for (uint64_t i = 1; i <= 8; i++) {
+        for (size_t off = 0; off < 4096; off += 64) {
+            uint64_t v0 = splitmix64(&rng);
+            uint64_t v1 = splitmix64(&rng);
+            uint64_t v2 = splitmix64(&rng);
+            uint64_t v3 = splitmix64(&rng);
+            memcpy(fill + off + 0, &v0, 8);
+            memcpy(fill + off + 8, &v1, 8);
+            memcpy(fill + off + 16, &v2, 8);
+            memcpy(fill + off + 24, &v3, 8);
+            memset(fill + off + 32, 0, 32);
+        }
+        CHECK(l15_zpool_put(p, 10000ULL + i, fill, 1, reentrant_test_cb, &rctx) == L15_OK,
+              "case2 fill put %" PRIu64 " failed", i);
+    }
+    CHECK(l15_zpool_put(p, k[3], p2, 1, reentrant_test_cb, &rctx) == L15_OK, "put k[3] failed");
+    for (uint64_t i = 9; i <= 40 && !rctx.saw_cb; i++) {
+        for (size_t off = 0; off < 4096; off += 64) {
+            uint64_t v0 = splitmix64(&rng);
+            uint64_t v1 = splitmix64(&rng);
+            uint64_t v2 = splitmix64(&rng);
+            uint64_t v3 = splitmix64(&rng);
+            memcpy(fill + off + 0, &v0, 8);
+            memcpy(fill + off + 8, &v1, 8);
+            memcpy(fill + off + 16, &v2, 8);
+            memcpy(fill + off + 24, &v3, 8);
+            memset(fill + off + 32, 0, 32);
+        }
+        CHECK(l15_zpool_put(p, 10000ULL + i, fill, 1, reentrant_test_cb, &rctx) == L15_OK,
+              "case2 wrap put %" PRIu64 " failed", i);
+    }
+    CHECK(rctx.saw_cb == 1, "reclaim_segment never triggered reentrant_test_cb on k[0]");
+    CHECK(rctx.rc_remove == -EBUSY && rctx.rc_get_rem == -EBUSY &&
+          rctx.rc_put == -EBUSY && rctx.rc_pop == -EBUSY && rctx.rc_drain == -EBUSY,
+          "reclaim_segment re-entrant guards failed: rem=%d get=%d put=%d pop=%d drain=%d",
+          rctx.rc_remove, rctx.rc_get_rem, rctx.rc_put, rctx.rc_pop, rctx.rc_drain);
+    CHECK(l15_zpool_contains(p, k[3]) == 1 &&
+          l15_zpool_get(p, k[3], out, &sib_dirty, 0) == L15_OK &&
+          sib_dirty == 1 && memcmp(out, p2, 4096) == 0,
+          "reclaim_segment dropped/corrupted dirty sibling k[3]!");
+    l15_zpool_destroy(p);
+}
+
 static void bench_profiles(void) {
     printf("Throughput & capacity benchmarks (48 MiB strict L1.5 cap, 64 KiB folios):\n");
     const size_t cap = 48 * 1024 * 1024;
@@ -483,6 +697,8 @@ int main(void) {
     test_bypass_and_stale_invalidation();
     test_dirty_safety_and_stateful_oracle();
     test_m10_m5_drain_and_counters();
+    test_small_256k_pool();
+    test_reentrant_evict_cb_safety();
     if (g_failures == 0) {
         printf("Functional & stateful oracle tests: PASS (0 failures)\n");
         bench_profiles();

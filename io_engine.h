@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Asynchronous O_DIRECT NVMe I/O engine built directly on Linux io_uring
  * (SINGLE_MMAP, SINGLE_ISSUER, R_DISABLED, NO_SQARRAY, CQSIZE, registered files).
@@ -41,6 +45,26 @@ int io_engine_open_striped(const char *const *paths,
                            int enable_defer_taskrun,
                            int alloc_internal_pool,
                            io_engine_t **out_eng);
+
+/* Transactional two-phase open for multi-shard callers: opens/creates files (recording
+ * newly created files separately), sets up io_uring, and leaves pre-existing files
+ * untouched (no ftruncate/fallocate) until io_engine_commit_backing() succeeds. If
+ * closed before io_engine_set_unlink_on_close(), ONLY newly created files are unlinked. */
+int io_engine_open_striped_deferred(const char *const *paths,
+                                    int num_files,
+                                    uint64_t num_pages,
+                                    size_t page_size,
+                                    uint32_t queue_depth,
+                                    int enable_defer_taskrun,
+                                    int alloc_internal_pool,
+                                    io_engine_t **out_eng);
+
+/* Size/allocate backing files opened via io_engine_open_striped_deferred(). When
+ * zero_existing!=0, pre-existing files are truncated to 0 before sizing. */
+int io_engine_commit_backing(io_engine_t *eng, int zero_existing);
+
+/* Commit final close-time unlink policy after all sibling shards finish initialization. */
+void io_engine_set_unlink_on_close(io_engine_t *eng, int unlink_on_close);
 
 void io_engine_close(io_engine_t *eng);
 
@@ -89,8 +113,15 @@ int io_engine_poll_cqe_ex(io_engine_t *eng, uint64_t *out_tag, int32_t *out_res,
 /* Persist all backing-file writes to storage via fdatasync(). */
 int io_engine_sync(io_engine_t *eng);
 
+/* Deterministically materialize every byte of an open backing fd and fdatasync (EINTR-safe). */
+int memtier_materialize_fd(int fd, uint64_t num_pages, size_t page_size, uint64_t seed);
+
 /* Initialize every byte of every backing page deterministically (works for single or striped). */
 int io_engine_materialize_pattern(io_engine_t *eng, uint64_t seed);
 void io_engine_get_stats(const io_engine_t *eng, io_engine_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MEMTIER_IO_ENGINE_H */

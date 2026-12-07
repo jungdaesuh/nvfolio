@@ -19,12 +19,14 @@ MAX_HOST_PSI_AVG10="20.0"
 NVME0_PARTUUID="${NVFOLIO_SWAP_PARTUUID:-}"
 NVME0_DEV=""
 NVME0_SWAP_UNIT=""
+SWAPFILE_UNIT=""
 SYS_BLOCK_ROOT="${SYS_BLOCK_ROOT:-/sys/class/block}"
 
 ROLLBACK_SUCCEEDED=0
 ROLLBACK_STAGE_CREATED=0
 stage_swap_active=0
 orphan_rollback_stage=0
+CLEANUP_TEMP_FILES=()
 
 usage() {
     cat <<'EOF'
@@ -97,16 +99,80 @@ if [[ ! "$NVME0_PARTUUID" =~ ^[0-9a-fA-F-]+$ ]] || (( ${#NVME0_PARTUUID} < 8 || 
     echo "ERROR: invalid --partuuid '${NVME0_PARTUUID}' (expected hex/hyphen PARTUUID)." >&2
     exit 2
 fi
+NVME0_PARTUUID="${NVME0_PARTUUID,,}"
 require_uint "--orig-swapfile-gib" "$ORIG_SWAPFILE_GIB"
 require_uint "--stage-size-gib" "$STAGE_SIZE_GIB"
 if [[ "$FINAL_SWAPFILE" != /* ]]; then
     echo "ERROR: --swapfile must be an absolute path, got '${FINAL_SWAPFILE}'." >&2
     exit 2
 fi
+raw_swapfile="$FINAL_SWAPFILE"
+trimmed_swapfile="${raw_swapfile%"${raw_swapfile##*[!/]}"}"
+if [[ -z "$trimmed_swapfile" ]]; then
+    echo "ERROR: --swapfile cannot be root '/': '${raw_swapfile}'." >&2
+    exit 2
+fi
+if [[ -L "$raw_swapfile" || -L "$trimmed_swapfile" ]]; then
+    echo "ERROR: --swapfile must not be a symlink: '${raw_swapfile}'." >&2
+    exit 2
+fi
+if ! FINAL_SWAPFILE="$(readlink -m -- "$raw_swapfile")"; then
+    echo "ERROR: failed to canonicalize --swapfile '${raw_swapfile}'." >&2
+    exit 2
+fi
+if [[ "$FINAL_SWAPFILE" != /* || "$FINAL_SWAPFILE" == "/" ]]; then
+    echo "ERROR: --swapfile must resolve to a non-root absolute path, got '${FINAL_SWAPFILE}'." >&2
+    exit 2
+fi
+if [[ -L "$FINAL_SWAPFILE" ]]; then
+    echo "ERROR: canonical --swapfile must not be a symlink: '${FINAL_SWAPFILE}'." >&2
+    exit 2
+fi
+if [[ -d "$FINAL_SWAPFILE" ]]; then
+    echo "ERROR: --swapfile must not be a directory: '${FINAL_SWAPFILE}'." >&2
+    exit 2
+fi
+if ! BACKUP_ROOT="$(readlink -m -- "$BACKUP_ROOT")"; then
+    echo "ERROR: failed to canonicalize --backup-root '${BACKUP_ROOT}'." >&2
+    exit 2
+fi
+if [[ -n "$BACKUP_DIR" ]]; then
+    if ! BACKUP_DIR="$(readlink -m -- "$BACKUP_DIR")"; then
+        echo "ERROR: failed to canonicalize --backup-dir '${BACKUP_DIR}'." >&2
+        exit 2
+    fi
+fi
+
+systemd_escape_swap_unit() {
+    local p="$1"
+    if command -v systemd-escape >/dev/null 2>&1; then
+        systemd-escape --path --suffix=swap -- "$p"
+        return $?
+    fi
+    local trimmed="${p#/}"
+    trimmed="${trimmed%/}"
+    local out="" i ch hex
+    local LC_ALL=C
+    for (( i = 0; i < ${#trimmed}; i++ )); do
+        ch="${trimmed:i:1}"
+        if [[ "$ch" == "/" ]]; then
+            out+="-"
+        elif (( i == 0 )) && [[ "$ch" == "." ]]; then
+            out+='\x2e'
+        elif [[ "$ch" =~ ^[A-Za-z0-9:_.]$ ]]; then
+            out+="$ch"
+        else
+            printf -v hex '%02x' "'$ch"
+            out+="\\x${hex}"
+        fi
+    done
+    printf '%s.swap\n' "$out"
+}
 
 escaped_partuuid="${NVME0_PARTUUID//-/\\x2d}"
 NVME0_DEV="/dev/disk/by-partuuid/${NVME0_PARTUUID}"
 NVME0_SWAP_UNIT="dev-disk-by\\x2dpartuuid-${escaped_partuuid}.swap"
+SWAPFILE_UNIT="$(systemd_escape_swap_unit "$FINAL_SWAPFILE")"
 if [[ "$FINAL_SWAPFILE" != "/swapfile" ]]; then
     APPLY_STAGE_SWAP="$(dirname "$FINAL_SWAPFILE")/.$(basename "$FINAL_SWAPFILE").nvfolio-stage"
     STAGE_SWAP="$(dirname "$FINAL_SWAPFILE")/.$(basename "$FINAL_SWAPFILE").nvfolio-rollback-stage"
@@ -122,12 +188,48 @@ fi
 
 require_tools() {
     local missing=() t
-    for t in findmnt lsblk blkid wipefs swapoff swapon mkswap systemctl fallocate zramctl modprobe sysctl df awk readlink stat tr grep sed chmod rm cp cat ls basename dirname; do
+    for t in findmnt lsblk blkid wipefs swapoff swapon mkswap systemctl fallocate zramctl modprobe sysctl df awk readlink stat mktemp sync mv tr grep sed chmod rm cp cat ls basename dirname; do
         command -v "$t" >/dev/null 2>&1 || missing+=("$t")
     done
     if (( ${#missing[@]} > 0 )); then
         echo "ERROR: missing required system tools: ${missing[*]}" >&2
         return 1
+    fi
+}
+
+register_temp_file() { CLEANUP_TEMP_FILES+=("$1"); }
+unregister_temp_file() {
+    local target="$1" kept=() f
+    for f in ${CLEANUP_TEMP_FILES[@]+"${CLEANUP_TEMP_FILES[@]}"}; do
+        [[ "$f" == "$target" ]] || kept+=("$f")
+    done
+    CLEANUP_TEMP_FILES=(${kept[@]+"${kept[@]}"})
+}
+
+fsync_path() {
+    local p="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); os.fsync(fd); os.close(fd)' "$p"
+    else
+        sync
+    fi
+}
+
+atomic_install_file() {
+    local src="$1" target="$2"
+    if [[ "$MODE" == "dry-run" ]]; then
+        printf '[DRY-RUN] atomic install (cp -L + fsync + mv) %s -> %s\n' "$src" "$target"
+    else
+        printf '[EXEC] atomic install %s -> %s\n' "$src" "$target"
+        local dir tmp
+        dir="$(dirname "$target")"
+        tmp="$(mktemp "${dir}/.$(basename "$target").nvfolio.XXXXXX")"
+        register_temp_file "$tmp"
+        cp -L --preserve=mode,timestamps "$src" "$tmp"
+        fsync_path "$tmp"
+        mv -f "$tmp" "$target"
+        fsync_path "$dir"
+        unregister_temp_file "$tmp"
     fi
 }
 
@@ -162,18 +264,97 @@ write_sysfs() {
 
 is_swap_active() {
     local dev="$1" swaps_file="${2:-/proc/swaps}"
-    awk -v d="$dev" 'NR>1 && $1 == d { found = 1 } END { exit(found ? 0 : 1) }' "$swaps_file"
+    local dev_canon dev_id="" cand entry_path entry_type entry_size entry_used entry_canon entry_id _rest
+    dev_canon="$(readlink -m -- "$dev" 2>/dev/null || printf '%s' "$dev")"
+    if [[ -e "$dev" ]]; then
+        cand="$(stat -Lc '%d:%i' -- "$dev" 2>/dev/null || true)"
+        [[ "$cand" =~ ^[0-9]+:[0-9]+$ ]] && dev_id="$cand"
+    fi
+    {
+        read -r _rest || true
+        while read -r entry_path entry_type entry_size entry_used _rest; do
+            [[ -n "$entry_path" ]] || continue
+            if [[ "$entry_path" == "$dev" || "$entry_path" == "$dev_canon" ]]; then
+                return 0
+            fi
+            entry_canon="$(readlink -m -- "$entry_path" 2>/dev/null || printf '%s' "$entry_path")"
+            if [[ "$entry_canon" == "$dev_canon" ]]; then
+                return 0
+            fi
+            if [[ -n "$dev_id" && -e "$entry_path" ]]; then
+                entry_id="$(stat -Lc '%d:%i' -- "$entry_path" 2>/dev/null || true)"
+                if [[ "$entry_id" =~ ^[0-9]+:[0-9]+$ && "$entry_id" == "$dev_id" ]]; then
+                    return 0
+                fi
+            fi
+        done
+    } < "$swaps_file"
+    return 1
 }
 
 # Sum free KiB across all active swap devices EXCLUDING the device about to be swapoff'd.
 other_swap_free_kib() {
     local exclude_dev="$1" swaps_file="${2:-/proc/swaps}"
-    awk -v d="$exclude_dev" 'NR>1 && $1 != d { s += ($3 - $4) } END { print s + 0 }' "$swaps_file"
+    local dev_canon dev_id="" cand entry_path entry_type entry_size entry_used entry_canon entry_id matched s=0 _rest
+    dev_canon="$(readlink -m -- "$exclude_dev" 2>/dev/null || printf '%s' "$exclude_dev")"
+    if [[ -e "$exclude_dev" ]]; then
+        cand="$(stat -Lc '%d:%i' -- "$exclude_dev" 2>/dev/null || true)"
+        [[ "$cand" =~ ^[0-9]+:[0-9]+$ ]] && dev_id="$cand"
+    fi
+    {
+        read -r _rest || true
+        while read -r entry_path entry_type entry_size entry_used _rest; do
+            [[ -n "$entry_path" && -n "$entry_size" && -n "$entry_used" ]] || continue
+            matched=0
+            if [[ "$entry_path" == "$exclude_dev" || "$entry_path" == "$dev_canon" ]]; then
+                matched=1
+            else
+                entry_canon="$(readlink -m -- "$entry_path" 2>/dev/null || printf '%s' "$entry_path")"
+                if [[ "$entry_canon" == "$dev_canon" ]]; then
+                    matched=1
+                elif [[ -n "$dev_id" && -e "$entry_path" ]]; then
+                    entry_id="$(stat -Lc '%d:%i' -- "$entry_path" 2>/dev/null || true)"
+                    if [[ "$entry_id" =~ ^[0-9]+:[0-9]+$ && "$entry_id" == "$dev_id" ]]; then
+                        matched=1
+                    fi
+                fi
+            fi
+            if (( matched == 0 )); then
+                s=$(( s + entry_size - entry_used ))
+            fi
+        done
+    } < "$swaps_file"
+    printf '%s\n' "$s"
 }
 
 swap_used_kib() {
     local target_dev="$1" swaps_file="${2:-/proc/swaps}"
-    awk -v d="$target_dev" 'NR>1 && $1 == d { u = $4; found = 1 } END { print (found ? u : 0) + 0 }' "$swaps_file"
+    local dev_canon dev_id="" cand entry_path entry_type entry_size entry_used entry_canon entry_id u=0 _rest
+    dev_canon="$(readlink -m -- "$target_dev" 2>/dev/null || printf '%s' "$target_dev")"
+    if [[ -e "$target_dev" ]]; then
+        cand="$(stat -Lc '%d:%i' -- "$target_dev" 2>/dev/null || true)"
+        [[ "$cand" =~ ^[0-9]+:[0-9]+$ ]] && dev_id="$cand"
+    fi
+    {
+        read -r _rest || true
+        while read -r entry_path entry_type entry_size entry_used _rest; do
+            [[ -n "$entry_path" && -n "$entry_used" ]] || continue
+            if [[ "$entry_path" == "$target_dev" || "$entry_path" == "$dev_canon" ]]; then
+                u=$(( entry_used + 0 ))
+                continue
+            fi
+            entry_canon="$(readlink -m -- "$entry_path" 2>/dev/null || printf '%s' "$entry_path")"
+            if [[ "$entry_canon" == "$dev_canon" ]]; then
+                u=$(( entry_used + 0 ))
+            elif [[ -n "$dev_id" && -e "$entry_path" ]]; then
+                entry_id="$(stat -Lc '%d:%i' -- "$entry_path" 2>/dev/null || true)"
+                if [[ "$entry_id" =~ ^[0-9]+:[0-9]+$ && "$entry_id" == "$dev_id" ]]; then
+                    u=$(( entry_used + 0 ))
+                fi
+            fi
+        done
+    } < "$swaps_file"
+    printf '%s\n' "$u"
 }
 
 mem_available_kib() {
@@ -215,6 +396,9 @@ verify_zram0_backing_dev() {
     if [[ "$disksize" == "0" ]]; then
         return 0
     fi
+    if [[ ! -e /sys/block/zram0/backing_dev ]]; then
+        return 0
+    fi
     if [[ ! -r /sys/block/zram0/backing_dev ]]; then
         echo "ERROR: active /dev/zram0 has unreadable backing_dev; refusing rollback." >&2
         return 1
@@ -245,6 +429,12 @@ check_evac_headroom_live() {
 
 cleanup_on_abort() {
     local rc=$?
+    local f
+    if [[ -n "${CLEANUP_TEMP_FILES+x}" ]]; then
+        for f in ${CLEANUP_TEMP_FILES[@]+"${CLEANUP_TEMP_FILES[@]}"}; do
+            rm -f "$f" 2>/dev/null || true
+        done
+    fi
     if [[ "$MODE" == "execute" && "$ROLLBACK_SUCCEEDED" -eq 0 ]]; then
         echo "" >&2
         echo "ERROR: rollback_swap_migration.sh aborted unexpectedly (rc=${rc}). Running safe cleanup..." >&2
@@ -262,7 +452,11 @@ cleanup_on_abort() {
                 echo "WARNING: ${STAGE_SWAP} remains active in /proc/swaps; leaving file linked on disk." >&2
             fi
         fi
-        echo "Retry command: sudo bash ${SCRIPT_DIR}/rollback_swap_migration.sh --partuuid ${NVME0_PARTUUID} --execute --backup-dir ${BACKUP_DIR}" >&2
+        local retry_extra=""
+        if [[ "${FINAL_SWAPFILE:-/swapfile}" != "/swapfile" ]]; then
+            retry_extra=" --swapfile ${FINAL_SWAPFILE}"
+        fi
+        echo "Retry command: sudo bash ${SCRIPT_DIR}/rollback_swap_migration.sh --partuuid ${NVME0_PARTUUID} --execute --backup-dir ${BACKUP_DIR}${retry_extra}" >&2
     fi
     exit "$rc"
 }
@@ -326,7 +520,8 @@ verify_partition_unmounted_no_holders() {
 
 ensure_headroom_for() {
     local target_dev="$1"
-    local used_kib other_free_kib avail_kib psi_val psi_ok=1 root_avail_gib created_stage_here=0
+    local used_kib other_free_kib avail_kib psi_val psi_ok=1 root_avail_kib root_avail_gib created_stage_here=0
+    local stage_need_kib orig_sf_kib cur_sf_kib=0 cur_sf_bytes=0 apply_stage_kib=0 apply_stage_bytes=0 extra_sf_kib=0 total_need_kib=0
     used_kib="$(swap_used_kib "$target_dev")"
     other_free_kib="$(other_swap_free_kib "$target_dev")"
     avail_kib="$(mem_available_kib)" || { echo "ERROR: failed reading MemAvailable." >&2; exit 1; }
@@ -358,9 +553,25 @@ ensure_headroom_for() {
                 echo "ERROR: unexpected rollback staging swapfile exists: ${STAGE_SWAP}" >&2
                 exit 1
             fi
-            root_avail_gib=$(( $(df -Pk "$(dirname "$STAGE_SWAP")" | awk 'NR==2 {print $4}') / 1048576 ))
-            if (( root_avail_gib < STAGE_SIZE_GIB + ORIG_SWAPFILE_GIB )); then
-                echo "ERROR: insufficient free space on $(dirname "$STAGE_SWAP") (${root_avail_gib} GiB) for rollback staging swap." >&2
+            root_avail_kib="$(df -Pk "$(dirname "$STAGE_SWAP")" | awk 'NR==2 {print $4}')"
+            root_avail_gib=$(( root_avail_kib / 1048576 ))
+            stage_need_kib=$(( STAGE_SIZE_GIB * 1048576 ))
+            orig_sf_kib=$(( ORIG_SWAPFILE_GIB * 1048576 ))
+            if [[ -f "$FINAL_SWAPFILE" && ! -L "$FINAL_SWAPFILE" ]]; then
+                cur_sf_bytes="$(stat -c %s "$FINAL_SWAPFILE" 2>/dev/null || echo 0)"
+                [[ "$cur_sf_bytes" =~ ^[0-9]+$ ]] && cur_sf_kib=$(( cur_sf_bytes / 1024 ))
+            fi
+            if [[ -f "$APPLY_STAGE_SWAP" && ! -L "$APPLY_STAGE_SWAP" ]]; then
+                apply_stage_bytes="$(stat -c %s "$APPLY_STAGE_SWAP" 2>/dev/null || echo 0)"
+                [[ "$apply_stage_bytes" =~ ^[0-9]+$ ]] && apply_stage_kib=$(( apply_stage_bytes / 1024 ))
+            fi
+            extra_sf_kib=$(( orig_sf_kib - cur_sf_kib - apply_stage_kib ))
+            if (( extra_sf_kib < 0 )); then
+                extra_sf_kib=0
+            fi
+            total_need_kib=$(( stage_need_kib + extra_sf_kib ))
+            if (( root_avail_kib < total_need_kib )); then
+                echo "ERROR: insufficient free space on $(dirname "$STAGE_SWAP") (${root_avail_gib} GiB; need >= $(( (total_need_kib + 1048575) / 1048576 )) GiB) for rollback staging swap." >&2
                 exit 1
             fi
             ROLLBACK_STAGE_CREATED=1
@@ -426,34 +637,82 @@ if (( ALLOW_DEFAULT_COMPACTION == 0 )); then
         exit 1
     fi
 fi
+# Parse pre-apply sysfs/unit state strictly via awk (never source untrusted files).
+state_env="${BACKUP_DIR}/state.env"
+state_swapfile_unit="$(read_state_env_key "$state_env" SWAPFILE_UNIT "")"
+if [[ -n "$state_swapfile_unit" ]]; then
+    if [[ ! "$state_swapfile_unit" =~ ^[A-Za-z0-9:_\\.-]+\.swap$ || "$state_swapfile_unit" == *..* ]]; then
+        echo "ERROR: invalid SWAPFILE_UNIT=${state_swapfile_unit} in ${state_env}" >&2
+        exit 1
+    fi
+    if [[ "$state_swapfile_unit" != "$SWAPFILE_UNIT" ]]; then
+        echo "ERROR: state.env SWAPFILE_UNIT=${state_swapfile_unit} does not match --swapfile ${FINAL_SWAPFILE} (derived ${SWAPFILE_UNIT})." >&2
+        exit 1
+    fi
+fi
+pre_zswap_enabled="$(read_state_env_key "$state_env" PRE_ZSWAP_ENABLED N)"
+pre_zswap_compressor="$(read_state_env_key "$state_env" PRE_ZSWAP_COMPRESSOR "")"
+pre_zswap_zpool="$(read_state_env_key "$state_env" PRE_ZSWAP_ZPOOL "")"
+pre_zswap_max_pool_pct="$(read_state_env_key "$state_env" PRE_ZSWAP_MAX_POOL_PCT "")"
+pre_zswap_shrinker="$(read_state_env_key "$state_env" PRE_ZSWAP_SHRINKER_ENABLED "")"
+pre_mthp_64k="$(read_state_env_key "$state_env" PRE_MTHP_64K_ENABLED never)"
+default_sf_existed=0
+if [[ -f "${BACKUP_DIR}/${SWAPFILE_UNIT}" && ! -L "${BACKUP_DIR}/${SWAPFILE_UNIT}" ]]; then
+    default_sf_existed=1
+elif [[ "$MODE" == "dry-run" && ! -d "$BACKUP_DIR" && -e "/etc/systemd/system/${SWAPFILE_UNIT}" ]]; then
+    default_sf_existed=1
+fi
+pre_swapfile_unit="$(read_state_env_key "$state_env" PRE_SWAPFILE_UNIT_EXISTED "$default_sf_existed")"
+pre_zram_wb_timer="$(read_state_env_key "$state_env" PRE_ZRAM_WB_TIMER_ACTIVE 0)"
+default_99_zram=0
+if [[ -f "${BACKUP_DIR}/99-zram.conf" && ! -L "${BACKUP_DIR}/99-zram.conf" ]]; then
+    default_99_zram=1
+elif [[ "$MODE" == "dry-run" && ! -d "$BACKUP_DIR" && -e /etc/sysctl.d/99-zram.conf ]]; then
+    default_99_zram=1
+fi
+had_99_zram_conf="$(read_state_env_key "$state_env" HAD_99_ZRAM_CONF "$default_99_zram")"
+default_zram_gen=0
+if [[ -f "${BACKUP_DIR}/zram-generator.conf" && ! -L "${BACKUP_DIR}/zram-generator.conf" ]]; then
+    default_zram_gen=1
+elif [[ "$MODE" == "dry-run" && ! -d "$BACKUP_DIR" && -e /etc/systemd/zram-generator.conf ]]; then
+    default_zram_gen=1
+fi
+had_zram_gen_conf="$(read_state_env_key "$state_env" HAD_ZRAM_GENERATOR_CONF "$default_zram_gen")"
+pre_zram0_existed="$(read_state_env_key "$state_env" PRE_ZRAM0_EXISTED 1)"
+
+case "$pre_zswap_enabled" in Y|N) ;; *) echo "ERROR: invalid PRE_ZSWAP_ENABLED=${pre_zswap_enabled} in ${state_env}" >&2; exit 1 ;; esac
+if [[ -n "$pre_zswap_compressor" && ! "$pre_zswap_compressor" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+    echo "ERROR: invalid PRE_ZSWAP_COMPRESSOR=${pre_zswap_compressor} in ${state_env}" >&2; exit 1
+fi
+if [[ -n "$pre_zswap_zpool" && ! "$pre_zswap_zpool" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+    echo "ERROR: invalid PRE_ZSWAP_ZPOOL=${pre_zswap_zpool} in ${state_env}" >&2; exit 1
+fi
+if [[ -n "$pre_zswap_max_pool_pct" ]] && { [[ ! "$pre_zswap_max_pool_pct" =~ ^[0-9]{1,3}$ ]] || (( 10#$pre_zswap_max_pool_pct > 100 )); }; then
+    echo "ERROR: invalid PRE_ZSWAP_MAX_POOL_PCT=${pre_zswap_max_pool_pct} in ${state_env}" >&2; exit 1
+fi
+case "$pre_zswap_shrinker" in ""|Y|N) ;; *) echo "ERROR: invalid PRE_ZSWAP_SHRINKER_ENABLED=${pre_zswap_shrinker} in ${state_env}" >&2; exit 1 ;; esac
+case "$pre_mthp_64k" in always|inherit|madvise|never) ;; *) echo "ERROR: invalid PRE_MTHP_64K_ENABLED=${pre_mthp_64k} in ${state_env}" >&2; exit 1 ;; esac
+case "$pre_swapfile_unit" in 0|1) ;; *) echo "ERROR: invalid PRE_SWAPFILE_UNIT_EXISTED=${pre_swapfile_unit} in ${state_env}" >&2; exit 1 ;; esac
+case "$pre_zram_wb_timer" in 0|1) ;; *) echo "ERROR: invalid PRE_ZRAM_WB_TIMER_ACTIVE=${pre_zram_wb_timer} in ${state_env}" >&2; exit 1 ;; esac
+case "$had_99_zram_conf" in 0|1) ;; *) echo "ERROR: invalid HAD_99_ZRAM_CONF=${had_99_zram_conf} in ${state_env}" >&2; exit 1 ;; esac
+case "$had_zram_gen_conf" in 0|1) ;; *) echo "ERROR: invalid HAD_ZRAM_GENERATOR_CONF=${had_zram_gen_conf} in ${state_env}" >&2; exit 1 ;; esac
+case "$pre_zram0_existed" in 0|1) ;; *) echo "ERROR: invalid PRE_ZRAM0_EXISTED=${pre_zram0_existed} in ${state_env}" >&2; exit 1 ;; esac
+
 if [[ "$MODE" == "execute" ]]; then
     if [[ ! -d "$BACKUP_DIR" ]]; then
         echo "ERROR: backup directory not found: ${BACKUP_DIR}" >&2
         exit 1
     fi
-    validate_backup_file "${BACKUP_DIR}/zram-generator.conf"
-    validate_backup_file "${BACKUP_DIR}/99-zram.conf"
-    if [[ -e "${BACKUP_DIR}/swapfile.swap" || -L "${BACKUP_DIR}/swapfile.swap" ]]; then
-        validate_backup_file "${BACKUP_DIR}/swapfile.swap"
+    if [[ "$had_zram_gen_conf" == "1" || -e "${BACKUP_DIR}/zram-generator.conf" || -L "${BACKUP_DIR}/zram-generator.conf" ]]; then
+        validate_backup_file "${BACKUP_DIR}/zram-generator.conf"
+    fi
+    if [[ "$had_99_zram_conf" == "1" || -e "${BACKUP_DIR}/99-zram.conf" || -L "${BACKUP_DIR}/99-zram.conf" ]]; then
+        validate_backup_file "${BACKUP_DIR}/99-zram.conf"
+    fi
+    if [[ "$pre_swapfile_unit" == "1" || -e "${BACKUP_DIR}/${SWAPFILE_UNIT}" || -L "${BACKUP_DIR}/${SWAPFILE_UNIT}" ]]; then
+        validate_backup_file "${BACKUP_DIR}/${SWAPFILE_UNIT}"
     fi
 fi
-
-# Parse pre-apply sysfs/unit state strictly via awk (never source untrusted files).
-state_env="${BACKUP_DIR}/state.env"
-pre_zswap_enabled="$(read_state_env_key "$state_env" PRE_ZSWAP_ENABLED N)"
-pre_mthp_64k="$(read_state_env_key "$state_env" PRE_MTHP_64K_ENABLED never)"
-default_sf_existed=0
-if [[ -f "${BACKUP_DIR}/swapfile.swap" && ! -L "${BACKUP_DIR}/swapfile.swap" ]]; then
-    default_sf_existed=1
-elif [[ "$MODE" == "dry-run" && ! -d "$BACKUP_DIR" && -e /etc/systemd/system/swapfile.swap ]]; then
-    default_sf_existed=1
-fi
-pre_swapfile_unit="$(read_state_env_key "$state_env" PRE_SWAPFILE_UNIT_EXISTED "$default_sf_existed")"
-pre_zram_wb_timer="$(read_state_env_key "$state_env" PRE_ZRAM_WB_TIMER_ACTIVE 0)"
-case "$pre_zswap_enabled" in Y|N) ;; *) echo "ERROR: invalid PRE_ZSWAP_ENABLED=${pre_zswap_enabled} in ${state_env}" >&2; exit 1 ;; esac
-case "$pre_mthp_64k" in always|inherit|madvise|never) ;; *) echo "ERROR: invalid PRE_MTHP_64K_ENABLED=${pre_mthp_64k} in ${state_env}" >&2; exit 1 ;; esac
-case "$pre_swapfile_unit" in 0|1) ;; *) echo "ERROR: invalid PRE_SWAPFILE_UNIT_EXISTED=${pre_swapfile_unit} in ${state_env}" >&2; exit 1 ;; esac
-case "$pre_zram_wb_timer" in 0|1) ;; *) echo "ERROR: invalid PRE_ZRAM_WB_TIMER_ACTIVE=${pre_zram_wb_timer} in ${state_env}" >&2; exit 1 ;; esac
 
 cur_zram_bd=""
 if [[ -r /sys/block/zram0/backing_dev ]]; then
@@ -467,7 +726,7 @@ if [[ "$cur_zram_bd" == "$nvme0_real" ]]; then
     zram_still_attached=1
 fi
 echo "  Target partition: ${NVME0_DEV} -> ${nvme0_real} (zram0_attached=${zram_still_attached})"
-echo "  Pre-apply target state: zswap=${pre_zswap_enabled} mthp_64k=${pre_mthp_64k} swapfile_unit=${pre_swapfile_unit} zram_wb_timer=${pre_zram_wb_timer}"
+echo "  Pre-apply target state: zswap=${pre_zswap_enabled} (comp=${pre_zswap_compressor:-unchanged} zpool=${pre_zswap_zpool:-unchanged} max_pool=${pre_zswap_max_pool_pct:-unchanged} shrinker=${pre_zswap_shrinker:-unchanged}) mthp_64k=${pre_mthp_64k} swapfile_unit=${SWAPFILE_UNIT}(existed=${pre_swapfile_unit}) zram_wb_timer=${pre_zram_wb_timer} had_99_zram=${had_99_zram_conf} had_zram_gen=${had_zram_gen_conf}"
 echo "  Current swap:"
 swapon --show --bytes | sed 's/^/    /'
 echo "  Current compaction_proactiveness=${compaction} thp/defrag=${thp_defrag}"
@@ -481,49 +740,64 @@ if (( orphan_rollback_stage == 1 )); then
     run_cmd rm -f "$STAGE_SWAP"
 fi
 
-# 1. Restore pre-apply 64 KiB mTHP & zswap state, remove migration boot units.
+# 1. Restore pre-apply 64 KiB mTHP & zswap state (disabling zswap before changing compressor/zpool), remove migration boot units.
 echo ""
 echo "--- Step 1: Restore mTHP-64k & zswap State, Remove Migration Units ---"
-write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled "$pre_mthp_64k"
+if [[ "$MODE" == "dry-run" || -w /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled ]]; then
+    write_sysfs /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled "$pre_mthp_64k"
+else
+    echo "  Note: /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled absent or not writable; skipping mTHP-64k restore."
+fi
 run_cmd rm -f /etc/tmpfiles.d/99-mthp-64k.conf
-write_sysfs /sys/module/zswap/parameters/enabled "$pre_zswap_enabled"
+if [[ -n "$pre_zswap_compressor" || -n "$pre_zswap_zpool" || -n "$pre_zswap_max_pool_pct" || -n "$pre_zswap_shrinker" ]]; then
+    if [[ "$MODE" == "dry-run" || -w /sys/module/zswap/parameters/enabled ]]; then
+        write_sysfs /sys/module/zswap/parameters/enabled N
+        if [[ "$MODE" == "execute" && -r /sys/module/zswap/parameters/enabled && "$(tr -d '[:space:]' < /sys/module/zswap/parameters/enabled)" != "N" ]]; then
+            echo "ERROR: failed to disable zswap before restoring parameters." >&2
+            exit 1
+        fi
+    fi
+    if [[ -n "$pre_zswap_compressor" && ( "$MODE" == "dry-run" || -w /sys/module/zswap/parameters/compressor ) ]]; then
+        write_sysfs /sys/module/zswap/parameters/compressor "$pre_zswap_compressor"
+    fi
+    if [[ -n "$pre_zswap_zpool" && ( "$MODE" == "dry-run" || -w /sys/module/zswap/parameters/zpool ) ]]; then
+        write_sysfs /sys/module/zswap/parameters/zpool "$pre_zswap_zpool"
+    fi
+    if [[ -n "$pre_zswap_max_pool_pct" && ( "$MODE" == "dry-run" || -w /sys/module/zswap/parameters/max_pool_percent ) ]]; then
+        write_sysfs /sys/module/zswap/parameters/max_pool_percent "$pre_zswap_max_pool_pct"
+    fi
+    if [[ -n "$pre_zswap_shrinker" && ( "$MODE" == "dry-run" || -w /sys/module/zswap/parameters/shrinker_enabled ) ]]; then
+        write_sysfs /sys/module/zswap/parameters/shrinker_enabled "$pre_zswap_shrinker"
+    fi
+fi
+if [[ "$MODE" == "dry-run" || -w /sys/module/zswap/parameters/enabled ]]; then
+    write_sysfs /sys/module/zswap/parameters/enabled "$pre_zswap_enabled"
+fi
 if [[ "$MODE" == "dry-run" ]] || unit_exists zswap-configure.service; then
     run_cmd systemctl disable zswap-configure.service
 fi
 run_cmd rm -f /etc/systemd/system/zswap-configure.service /etc/modules-load.d/zswap-zstd.conf
 
-# 2. Clean up any leftover apply staging swapfile.
+# 2. State-driven NVMe partition / zram0 restoration FIRST (restores zram0 headroom before draining leftover apply staging swap).
 echo ""
-echo "--- Step 2: Clean Up Leftover Apply Staging Swapfile (if present) ---"
-if [[ "$MODE" == "dry-run" ]] || [[ -e "$APPLY_STAGE_SWAP" ]] || is_swap_active "$APPLY_STAGE_SWAP"; then
-    if [[ "$MODE" == "dry-run" ]] || is_swap_active "$APPLY_STAGE_SWAP"; then
-        ensure_headroom_for "$APPLY_STAGE_SWAP"
-        run_cmd swapoff -- "$APPLY_STAGE_SWAP"
-        if [[ "$MODE" == "execute" ]] && is_swap_active "$APPLY_STAGE_SWAP"; then
-            echo "ERROR: ${APPLY_STAGE_SWAP} still active in /proc/swaps; refusing rm -f." >&2
-            exit 1
-        fi
-    fi
-    if [[ "$MODE" == "dry-run" || -e "$APPLY_STAGE_SWAP" ]]; then
-        run_cmd rm -f "$APPLY_STAGE_SWAP"
-    fi
-fi
-
-# 3. State-driven NVMe partition / zram0 restoration (skip wipefs/recreate cleanly if zram0 is STILL attached).
-echo ""
-echo "--- Step 3: State-Driven NVMe Partition / zram0 Restoration ---"
+echo "--- Step 2: State-Driven NVMe Partition / zram0 Restoration ---"
 if (( zram_still_attached == 1 )); then
     echo "  State: zram0 is STILL attached to ${nvme0_real} (partial apply in Stages 1-3); skipping wipefs and zram reset."
-    if [[ "$MODE" == "dry-run" || "$(readlink -f /etc/systemd/zram-generator.conf 2>/dev/null || true)" == "/dev/null" ]]; then
-        run_cmd rm -f /etc/systemd/zram-generator.conf
-        run_cmd cp -a "${BACKUP_DIR}/zram-generator.conf" /etc/systemd/zram-generator.conf
+    if [[ "$had_zram_gen_conf" == "1" ]]; then
+        if [[ "$MODE" == "dry-run" || "$(readlink -f /etc/systemd/zram-generator.conf 2>/dev/null || true)" == "/dev/null" || ! -e /etc/systemd/zram-generator.conf ]]; then
+            atomic_install_file "${BACKUP_DIR}/zram-generator.conf" /etc/systemd/zram-generator.conf
+        fi
+    else
+        if [[ "$MODE" == "dry-run" || "$(readlink -f /etc/systemd/zram-generator.conf 2>/dev/null || true)" == "/dev/null" ]]; then
+            run_cmd rm -f /etc/systemd/zram-generator.conf
+        fi
     fi
     if [[ "$MODE" == "dry-run" ]] || unit_exists "$NVME0_SWAP_UNIT"; then
         run_cmd systemctl disable "$NVME0_SWAP_UNIT"
         run_cmd rm -f "/etc/systemd/system/${NVME0_SWAP_UNIT}"
     fi
     run_cmd systemctl daemon-reload
-    if ! is_swap_active /dev/zram0; then
+    if ! is_swap_active /dev/zram0 && [[ "$had_zram_gen_conf" == "1" || "$pre_zram0_existed" == "1" ]]; then
         run_cmd systemctl start dev-zram0.swap
     fi
 else
@@ -545,27 +819,49 @@ else
         verify_partition_unmounted_no_holders "$nvme0_real" 0
     fi
     run_cmd wipefs -a "$NVME0_DEV"
-    run_cmd rm -f /etc/systemd/zram-generator.conf
-    run_cmd cp -a "${BACKUP_DIR}/zram-generator.conf" /etc/systemd/zram-generator.conf
+    if [[ "$had_zram_gen_conf" == "1" ]]; then
+        atomic_install_file "${BACKUP_DIR}/zram-generator.conf" /etc/systemd/zram-generator.conf
+    elif [[ "$MODE" == "dry-run" || "$(readlink -f /etc/systemd/zram-generator.conf 2>/dev/null || true)" == "/dev/null" ]]; then
+        run_cmd rm -f /etc/systemd/zram-generator.conf
+    fi
     run_cmd systemctl daemon-reload
-    run_cmd systemctl start systemd-zram-setup@zram0.service dev-zram0.swap
+    if [[ "$had_zram_gen_conf" == "1" || "$pre_zram0_existed" == "1" ]]; then
+        run_cmd systemctl start systemd-zram-setup@zram0.service dev-zram0.swap
+    fi
 fi
 if [[ "$pre_zram_wb_timer" == "1" ]] && unit_exists zram-writeback.timer; then
     run_cmd systemctl start zram-writeback.timer
 fi
 
-# 4. Restore original swapfile size and restore swapfile.swap unit.
+# 3. Clean up any leftover apply staging swapfile AFTER zram0 headroom is restored.
+echo ""
+echo "--- Step 3: Clean Up Leftover Apply Staging Swapfile (if present) ---"
+if [[ "$MODE" == "dry-run" ]] || [[ -e "$APPLY_STAGE_SWAP" || -L "$APPLY_STAGE_SWAP" ]] || is_swap_active "$APPLY_STAGE_SWAP"; then
+    if [[ "$MODE" == "dry-run" ]] || is_swap_active "$APPLY_STAGE_SWAP"; then
+        ensure_headroom_for "$APPLY_STAGE_SWAP"
+        run_cmd swapoff -- "$APPLY_STAGE_SWAP"
+        if [[ "$MODE" == "execute" ]] && is_swap_active "$APPLY_STAGE_SWAP"; then
+            echo "ERROR: ${APPLY_STAGE_SWAP} still active in /proc/swaps; refusing rm -f." >&2
+            exit 1
+        fi
+    fi
+    if [[ "$MODE" == "dry-run" || -e "$APPLY_STAGE_SWAP" || -L "$APPLY_STAGE_SWAP" ]]; then
+        run_cmd rm -f "$APPLY_STAGE_SWAP"
+    fi
+fi
+
+# 4. Restore original swapfile size and restore its systemd .swap unit.
 echo ""
 echo "--- Step 4: Restore ${ORIG_SWAPFILE_GIB} GiB ${FINAL_SWAPFILE} ---"
 cur_sf_bytes=0
-if [[ -f "$FINAL_SWAPFILE" ]]; then
+if [[ -f "$FINAL_SWAPFILE" && ! -L "$FINAL_SWAPFILE" ]]; then
     cur_sf_bytes="$(stat -c %s "$FINAL_SWAPFILE" 2>/dev/null || echo 0)"
 fi
 orig_sf_bytes=$(( ORIG_SWAPFILE_GIB * 1073741824 ))
 if [[ "$MODE" == "dry-run" ]] || (( cur_sf_bytes != orig_sf_bytes )); then
     ensure_headroom_for "$FINAL_SWAPFILE"
-    if unit_exists swapfile.swap; then
-        run_cmd systemctl stop swapfile.swap
+    if unit_exists "$SWAPFILE_UNIT"; then
+        run_cmd systemctl stop "$SWAPFILE_UNIT"
     fi
     if [[ "$MODE" == "dry-run" ]] || is_swap_active "$FINAL_SWAPFILE"; then
         run_cmd swapoff -- "$FINAL_SWAPFILE"
@@ -579,30 +875,41 @@ if [[ "$MODE" == "dry-run" ]] || (( cur_sf_bytes != orig_sf_bytes )); then
     run_cmd chmod 0600 "$FINAL_SWAPFILE"
     run_cmd mkswap "$FINAL_SWAPFILE"
 else
-    echo "  State: ${FINAL_SWAPFILE} is already ${ORIG_SWAPFILE_GIB} GiB; skipping swapfile rebuild."
+    echo "  State: ${FINAL_SWAPFILE} is already ${ORIG_SWAPFILE_GIB} GiB; verifying permissions and swap header."
+    if ! is_swap_active "$FINAL_SWAPFILE"; then
+        run_cmd chmod 0600 "$FINAL_SWAPFILE"
+        sf_sig="$(blkid -o value -s TYPE "$FINAL_SWAPFILE" 2>/dev/null || true)"
+        if [[ "$sf_sig" != "swap" ]]; then
+            echo "  State: ${FINAL_SWAPFILE} lacks valid swap header (blkid TYPE=${sf_sig:-none}); running mkswap."
+            run_cmd mkswap "$FINAL_SWAPFILE"
+        fi
+    fi
 fi
-if [[ -f "${BACKUP_DIR}/swapfile.swap" && ! -L "${BACKUP_DIR}/swapfile.swap" ]]; then
-    run_cmd cp -L --preserve=mode,timestamps "${BACKUP_DIR}/swapfile.swap" /etc/systemd/system/swapfile.swap
+if [[ -f "${BACKUP_DIR}/${SWAPFILE_UNIT}" && ! -L "${BACKUP_DIR}/${SWAPFILE_UNIT}" ]]; then
+    atomic_install_file "${BACKUP_DIR}/${SWAPFILE_UNIT}" "/etc/systemd/system/${SWAPFILE_UNIT}"
     run_cmd systemctl daemon-reload
     if [[ "$MODE" == "dry-run" ]] || ! is_swap_active "$FINAL_SWAPFILE"; then
-        run_cmd systemctl start swapfile.swap
+        run_cmd systemctl start "$SWAPFILE_UNIT"
     fi
 elif [[ "$pre_swapfile_unit" == "0" ]]; then
-    if [[ "$MODE" == "dry-run" || -e /etc/systemd/system/swapfile.swap ]]; then
-        run_cmd rm -f /etc/systemd/system/swapfile.swap
+    if [[ "$MODE" == "dry-run" || -e "/etc/systemd/system/${SWAPFILE_UNIT}" ]]; then
+        if unit_exists "$SWAPFILE_UNIT"; then
+            run_cmd systemctl disable "$SWAPFILE_UNIT" || true
+        fi
+        run_cmd rm -f "/etc/systemd/system/${SWAPFILE_UNIT}"
         run_cmd systemctl daemon-reload
     fi
     if [[ "$MODE" == "dry-run" ]] || ! is_swap_active "$FINAL_SWAPFILE"; then
-        if unit_exists swapfile.swap; then
-            run_cmd systemctl start swapfile.swap
+        if unit_exists "$SWAPFILE_UNIT"; then
+            run_cmd systemctl start "$SWAPFILE_UNIT"
         else
             run_cmd swapon --priority 10 --discard "$FINAL_SWAPFILE"
         fi
     fi
 else
-    run_cmd cp -L --preserve=mode,timestamps "${BACKUP_DIR}/swapfile.swap" /etc/systemd/system/swapfile.swap
+    atomic_install_file "${BACKUP_DIR}/${SWAPFILE_UNIT}" "/etc/systemd/system/${SWAPFILE_UNIT}"
     run_cmd systemctl daemon-reload
-    run_cmd systemctl start swapfile.swap
+    run_cmd systemctl start "$SWAPFILE_UNIT"
 fi
 
 if [[ "$MODE" == "dry-run" ]]; then
@@ -634,12 +941,19 @@ elif (( stage_swap_active == 1 )); then
     fi
 fi
 
-# 5. Restore 99-zram.conf sysctls & try-restart earlyoom.
+# 5. Restore 99-zram.conf sysctls (if originally present) & try-restart earlyoom.
 echo ""
 echo "--- Step 5: Restore 99-zram.conf & earlyoom ---"
 run_cmd rm -f /etc/sysctl.d/99-nvfolio-swap.conf
-run_cmd cp -a "${BACKUP_DIR}/99-zram.conf" /etc/sysctl.d/99-zram.conf
-run_cmd sysctl -p /etc/sysctl.d/99-zram.conf
+if [[ "$had_99_zram_conf" == "1" ]]; then
+    atomic_install_file "${BACKUP_DIR}/99-zram.conf" /etc/sysctl.d/99-zram.conf
+    run_cmd sysctl -p /etc/sysctl.d/99-zram.conf
+else
+    if [[ "$MODE" == "dry-run" || -e /etc/sysctl.d/99-zram.conf ]]; then
+        run_cmd rm -f /etc/sysctl.d/99-zram.conf
+    fi
+    run_cmd sysctl --system
+fi
 if [[ "$MODE" == "execute" && "$ALLOW_DEFAULT_COMPACTION" -eq 0 && "$(sysctl -n vm.compaction_proactiveness)" != "0" ]]; then
     echo "ERROR: vm.compaction_proactiveness drifted from 0!" >&2
     exit 1

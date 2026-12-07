@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Bounded-memory (<= 12.5 MiB), sub-microsecond online page-access predictor
  * and Belady-mimicking eviction priority engine (pure computation, zero OS I/O).
@@ -110,5 +114,9 @@ int32_t predictor_evict_priority(const predictor_t *pred, uint64_t page_idx);
 
 void predictor_reset_stats(predictor_t *pred);
 void predictor_get_stats(const predictor_t *pred, predictor_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MEMTIER_PREDICTOR_H */

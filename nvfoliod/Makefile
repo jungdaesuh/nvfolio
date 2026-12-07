@@ -1,3 +1,5 @@
+.DELETE_ON_ERROR:
+
 CC ?= gcc
 CLANG ?= clang
 MARCH ?= native
@@ -50,7 +52,7 @@ test-unit: test_nvfoliod
 	./test_nvfoliod --unit-only
 
 test-asan: test_nvfoliod.c nvfoliod.c nvfoliod.h nvfoliod_shared.h nvfoliod_libbpf.h $(PRED_SRC) $(PRED_HDR)
-	$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		-Wall -Wextra -Werror -std=gnu11 -pthread -DNVFOLIOD_NO_MAIN \
 		test_nvfoliod.c nvfoliod.c $(PRED_SRC) -o test_nvfoliod_asan $(LDFLAGS)
 	./test_nvfoliod_asan --unit-only

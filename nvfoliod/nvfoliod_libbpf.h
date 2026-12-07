@@ -12,6 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct bpf_object;
 struct bpf_program;
 struct bpf_link;
@@ -51,5 +55,9 @@ struct ring_buffer *ring_buffer__new(int map_fd,
                                      const struct ring_buffer_opts *opts);
 int ring_buffer__poll(struct ring_buffer *rb, int timeout_ms);
 void ring_buffer__free(struct ring_buffer *rb);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* NVFOLIO_NVFOLIOD_LIBBPF_H */

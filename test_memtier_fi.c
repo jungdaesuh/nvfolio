@@ -41,6 +41,28 @@
 
 static volatile const char *g_current_test = "init";
 
+/* M6: Track active test backing paths so even a failing CHECK() unlinks them cleanly. */
+#define FI_MAX_CLEANUP_PATHS 16
+static char g_cleanup_paths[FI_MAX_CLEANUP_PATHS][528];
+static int g_cleanup_count = 0;
+
+static void fi_cleanup_atexit(void) {
+    for (int i = 0; i < g_cleanup_count; i++) {
+        if (g_cleanup_paths[i][0] != '\0') unlink(g_cleanup_paths[i]);
+    }
+    g_cleanup_count = 0;
+}
+
+static void fi_track_path(const char *path) {
+    if (!path || !path[0] || g_cleanup_count >= FI_MAX_CLEANUP_PATHS) return;
+    snprintf(g_cleanup_paths[g_cleanup_count], sizeof(g_cleanup_paths[0]), "%s", path);
+    g_cleanup_count++;
+}
+
+static void fi_clear_tracked_paths(void) {
+    g_cleanup_count = 0;
+}
+
 static void on_watchdog(int sig) {
     (void)sig;
     const char *msg1 = "\nFAIL [WATCHDOG TIMEOUT]: hang/deadlock/spin detected in test: ";
@@ -210,6 +232,19 @@ static _Atomic uint64_t fi_wcqe_arm_fwd_base = 0;
 static _Atomic int fi_wcqe_arm_fwd_rb_fail = 0;
 static _Atomic int fi_wcqe_arm_fwd_count = 0;
 
+/* Phase 1 (FI-21) controls: write-CQE hold, UFFDIO_WAKE counter, range madvise fail, WP-armed pagemap skip. */
+static _Atomic int fi_hold_write_cqe = 0;
+static _Atomic int fi_held_wcqe_valid = 0;
+static uint64_t fi_held_wcqe_tag = 0;
+static int32_t fi_held_wcqe_res = 0;
+static _Atomic uint64_t fi_count_wake_addr = 0;
+static _Atomic int fi_count_wake_hits = 0;
+static _Atomic uint64_t fi_madv_range_lo = 0;
+static _Atomic uint64_t fi_madv_range_hi = 0;
+static _Atomic int fi_madv_range_hits = 0;
+static _Atomic uint64_t fi_wp_arm_pagemap_skip_addr = 0;
+static _Atomic int fi_pread_pagemap_skip = 0;
+
 static void fi_wcqe_close_shadow(void) {
     pthread_mutex_lock(&fi_wcqe_mu);
     if (fi_wcqe_shadow_fd >= 0) {
@@ -333,6 +368,15 @@ static void fi_reset_all(void) {
     atomic_store(&fi_wcqe_arm_fwd_base, 0);
     atomic_store(&fi_wcqe_arm_fwd_rb_fail, 0);
     atomic_store(&fi_wcqe_arm_fwd_count, 0);
+    atomic_store(&fi_hold_write_cqe, 0);
+    atomic_store(&fi_held_wcqe_valid, 0);
+    atomic_store(&fi_count_wake_addr, 0);
+    atomic_store(&fi_count_wake_hits, 0);
+    atomic_store(&fi_madv_range_lo, 0);
+    atomic_store(&fi_madv_range_hi, 0);
+    atomic_store(&fi_madv_range_hits, 0);
+    atomic_store(&fi_wp_arm_pagemap_skip_addr, 0);
+    atomic_store(&fi_pread_pagemap_skip, 0);
 }
 
 static int consume_budget(_Atomic int *left, _Atomic int *hits) {
@@ -347,6 +391,17 @@ static int consume_budget(_Atomic int *left, _Atomic int *hits) {
 }
 
 int __wrap_madvise(void *addr, size_t length, int advice) {
+    if (advice == MADV_DONTNEED) {
+        uint64_t rlo = atomic_load(&fi_madv_range_lo);
+        uint64_t rhi = atomic_load(&fi_madv_range_hi);
+        uint64_t a = (uint64_t)(uintptr_t)addr;
+        uint64_t b = a + length;
+        if (rlo != 0 && a < rhi && b > rlo) {
+            atomic_fetch_add(&fi_madv_range_hits, 1);
+            errno = ENOMEM;
+            return -1;
+        }
+    }
     if (advice == MADV_DONTNEED && atomic_load(&fi_madvise_partial_active)) {
         uint64_t pa = atomic_load(&fi_madvise_partial_addr);
         uint64_t a = (uint64_t)(uintptr_t)addr;
@@ -387,10 +442,17 @@ ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset) {
         ssize_t rl = readlink(lp, target, sizeof(target) - 1);
         if (rl > 0) {
             target[rl] = '\0';
-            if (strstr(target, "/pagemap") != NULL &&
-                consume_budget(&fi_pread_pagemap_eio_left, &fi_pread_pagemap_eio_hits)) {
-                errno = EIO;
-                return -1;
+            if (strstr(target, "/pagemap") != NULL) {
+                int sk = atomic_load(&fi_pread_pagemap_skip);
+                while (sk > 0) {
+                    if (atomic_compare_exchange_weak(&fi_pread_pagemap_skip, &sk, sk - 1)) {
+                        return __real_pread(fd, buf, count, offset);
+                    }
+                }
+                if (consume_budget(&fi_pread_pagemap_eio_left, &fi_pread_pagemap_eio_hits)) {
+                    errno = EIO;
+                    return -1;
+                }
             }
         }
     }
@@ -433,6 +495,21 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
         uint64_t arm_a = atomic_load(&fi_wp_arm_iobuf_enomem_addr);
         if (arm_a != 0 && (wp->mode & UFFDIO_WRITEPROTECT_MODE_WP) != 0 && wp->range.start == arm_a) {
             atomic_store(&fi_copy_iobuf_enomem, 1);
+        }
+        uint64_t pm_a = atomic_load(&fi_wp_arm_pagemap_skip_addr);
+        if (pm_a != 0 && (wp->mode & UFFDIO_WRITEPROTECT_MODE_WP) != 0 && wp->range.start == pm_a) {
+            atomic_store(&fi_wp_arm_pagemap_skip_addr, 0);
+            atomic_store(&fi_pread_pagemap_skip, 1);
+            atomic_store(&fi_pread_pagemap_eio_left, 1);
+        }
+        return __real_ioctl(fd, request, arg);
+    }
+
+    if (request == UFFDIO_WAKE && arg != NULL) {
+        struct uffdio_range *rg = (struct uffdio_range *)arg;
+        uint64_t waddr = atomic_load(&fi_count_wake_addr);
+        if (waddr != 0 && rg->start == waddr) {
+            atomic_fetch_add(&fi_count_wake_hits, 1);
         }
         return __real_ioctl(fd, request, arg);
     }
@@ -479,12 +556,12 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
                 return r;
             }
         }
-        /* Real kernel EEXIST: pre-populate first 4 KiB subpage (DONTWAKE|WP), then let kernel return EEXIST!
-         * Optionally arms a 1-shot madvise(-ENOMEM) to exercise CE-7 EEXIST rollback madvise failure. */
+        /* Real kernel EEXIST: pre-populate first 4 KiB subpage preserving caller WP mode,
+         * then let kernel return EEXIST! (Fixed C1 mock: never inject synthetic WP when arm_wp=0.) */
         if (cp->len == 65536 && consume_budget(&fi_copy_eexist_left, &fi_copy_eexist_hits)) {
             struct uffdio_copy pre = *cp;
             pre.len = 4096;
-            pre.mode = UFFDIO_COPY_MODE_WP | UFFDIO_COPY_MODE_DONTWAKE;
+            pre.mode = (cp->mode & UFFDIO_COPY_MODE_WP) | UFFDIO_COPY_MODE_DONTWAKE;
             int rpre = __real_ioctl(fd, UFFDIO_COPY, &pre);
             (void)rpre;
             int r = __real_ioctl(fd, UFFDIO_COPY, cp);
@@ -826,9 +903,26 @@ int __wrap_io_engine_submit_write_ext(io_engine_t *eng, uint64_t page_idx, const
 }
 
 int __wrap_io_engine_poll_cqe(io_engine_t *eng, uint64_t *out_tag, int32_t *out_res) {
-    int r = __real_io_engine_poll_cqe(eng, out_tag, out_res);
-    if (r == 1 && out_tag && out_res) fi_wcqe_maybe_fail_cqe(*out_tag, out_res);
-    return r;
+    if (!atomic_load(&fi_hold_write_cqe) && atomic_load(&fi_held_wcqe_valid)) {
+        atomic_store(&fi_held_wcqe_valid, 0);
+        if (out_tag) *out_tag = fi_held_wcqe_tag;
+        if (out_res) *out_res = fi_held_wcqe_res;
+        if (out_tag && out_res) fi_wcqe_maybe_fail_cqe(*out_tag, out_res);
+        return 1;
+    }
+    for (;;) {
+        int r = __real_io_engine_poll_cqe(eng, out_tag, out_res);
+        if (r != 1) return r;
+        if (atomic_load(&fi_hold_write_cqe) && out_tag && (*out_tag & (1ULL << 63)) != 0 &&
+            !atomic_load(&fi_held_wcqe_valid)) {
+            fi_held_wcqe_tag = *out_tag;
+            fi_held_wcqe_res = out_res ? *out_res : 0;
+            atomic_store(&fi_held_wcqe_valid, 1);
+            continue;
+        }
+        if (out_tag && out_res) fi_wcqe_maybe_fail_cqe(*out_tag, out_res);
+        return 1;
+    }
 }
 
 int __wrap_io_engine_poll_cqe_ex(io_engine_t *eng, uint64_t *out_tag, int32_t *out_res,
@@ -2818,6 +2912,21 @@ static void test_fi18_m6_persist_rescued_dirty_fail(const char *dir) {
 #define MADV_PAGEOUT 21
 #endif
 
+static uint64_t fi_swap_free_kib(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    uint64_t val = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "SwapFree:", 9) == 0) {
+            (void)sscanf(line + 9, "%" SCNu64, &val);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
 static void fi_count_swapped_4k(const void *addr, size_t len, int *out_swapped, int *out_mc0) {
     int sw = 0, mc0 = 0;
     int pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -2830,7 +2939,9 @@ static void fi_count_swapped_4k(const void *addr, size_t len, int *out_swapped, 
         CHECK(n == (ssize_t)sizeof(ent), "pagemap pread failed");
         unsigned char mc = 0;
         int mrc = mincore((void *)(p + off), 4096u, &mc);
-        if ((ent & (1ULL << 62)) != 0) {
+        /* M6: Check exact swap-PTE condition (present==0 && swapped==1). On async disk swapfiles,
+         * kernel swap-cache retention can keep mincore()==1 even while the PTE is swapped. */
+        if ((ent & (1ULL << 63)) == 0 && (ent & (1ULL << 62)) != 0) {
             sw++;
             if (mrc == 0 && (mc & 1u) == 0) mc0++;
         }
@@ -2857,11 +2968,15 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
 
     const size_t page_size = 65536;
     const size_t wpp = page_size / sizeof(uint64_t);
-
+    int sw_a = 0, mc0_a = 0, sw_b = 0, mc0_b = 0;
+    int eop_hits = 0, b_pin_hits = 0;
+    uint64_t swap_free_kib = fi_swap_free_kib();
+    if (swap_free_kib >= 4096u) {
     /* 19a: COPY engine dirty folio with MADV_PAGEOUT swapped 4 KiB subpages! */
     char path_a[512];
     snprintf(path_a, sizeof(path_a), "%s/fi19a_copy_pageout.bin", dir);
     unlink(path_a);
+    fi_track_path(path_a);
     const uint64_t a_pages = 32, a_budget = 16;
     tier_arena_config_t cfg_a = {
         .backing_path = path_a,
@@ -2890,10 +3005,9 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
     for (uint64_t p = 6; p < 12; p++) {
         CHECK(__real_madvise(base_a + p * wpp, page_size, MADV_PAGEOUT) == 0, "fi19a whole PAGEOUT failed");
     }
-    int sw_a = 0, mc0_a = 0;
     fi_count_swapped_4k(base_a, 12u * page_size, &sw_a, &mc0_a);
-    CHECK(sw_a > 0 && mc0_a > 0,
-          "vacuous FI-19a: expected swapped 4K with mincore==0 (sw=%d mc0=%d)", sw_a, mc0_a);
+    CHECK(sw_a > 0,
+          "vacuous FI-19a: expected swapped 4K via pagemap bit62==1 (sw=%d mc0=%d)", sw_a, mc0_a);
 
     /* Evict under pressure, then evict_all + destroy_checked -> reopen verifies 100% non-zero! */
     for (uint64_t p = 12; p < a_pages; p++) {
@@ -2916,6 +3030,7 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
     char path_b[512];
     snprintf(path_b, sizeof(path_b), "%s/fi19b_move_pageout.bin", dir);
     unlink(path_b);
+    fi_track_path(path_b);
     const uint64_t b_pages = 40, b_budget = 16;
     tier_arena_config_t cfg_b = {
         .backing_path = path_b,
@@ -2952,11 +3067,10 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
     /* (iii) Page 5: partial swapped (sp0..sp7) + pinned reverse -EBUSY (WP+copy fallback with swapped subpages!). */
     CHECK(__real_madvise(base_b + 5u * wpp, 8u * 4096u, MADV_PAGEOUT) == 0, "fi19b partial PAGEOUT failed");
 
-    int sw_b = 0, mc0_b = 0;
     for (int retry = 0; retry < 4; retry++) {
         sw_b = 0; mc0_b = 0;
         fi_count_swapped_4k(base_b, 6u * page_size, &sw_b, &mc0_b);
-        if (sw_b >= 24 && mc0_b >= 4) break;
+        if (sw_b >= 24) break;
         for (uint64_t p = 0; p < 4; p++) {
             uint8_t *pgb = (uint8_t *)(base_b + p * wpp);
             (void)__real_madvise(pgb + 2u * 4096u, 4096u, MADV_PAGEOUT);
@@ -2964,8 +3078,8 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
         (void)__real_madvise(base_b + 4u * wpp, page_size, MADV_PAGEOUT);
         (void)__real_madvise(base_b + 5u * wpp, 8u * 4096u, MADV_PAGEOUT);
     }
-    CHECK(sw_b >= 24 && mc0_b >= 4,
-          "vacuous FI-19b: expected >=24 swapped 4K subpages with >=4 mincore==0 (sw=%d mc0=%d)", sw_b, mc0_b);
+    CHECK(sw_b >= 24,
+          "vacuous FI-19b: expected >=24 swapped 4K subpages via pagemap bit62==1 (sw=%d mc0=%d)", sw_b, mc0_b);
 
     atomic_store(&fi_move_holes_eopnotsupp_left, 2);
     atomic_store(&fi_move_pin_ebusy_addr, (uint64_t)(uintptr_t)(base_b + 4u * wpp));
@@ -2975,8 +3089,8 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
         fill_folio_16sp(base_b + p * wpp, wpp, p, 0x19B0ULL, 0);
     }
     CHECK(tier_arena_evict_all(b) == 0, "Fable M-1/Adv#3 REGRESSION (19b): MOVE evict_all failed!");
-    int eop_hits = atomic_load(&fi_move_holes_eopnotsupp_hits);
-    int b_pin_hits = atomic_load(&fi_move_pin_ebusy_hits);
+    eop_hits = atomic_load(&fi_move_holes_eopnotsupp_hits);
+    b_pin_hits = atomic_load(&fi_move_pin_ebusy_hits);
     CHECK(eop_hits == 2 && b_pin_hits >= 2,
           "vacuous FI-19b: expected eopnotsupp==2 && pin_ebusy>=2, got eop=%d pin=%d",
           eop_hits, b_pin_hits);
@@ -3010,6 +3124,10 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
     }
     tier_arena_destroy(b_chk);
     unlink(path_b);
+    } else {
+        printf("  [SKIP] FI-19a/b MADV_PAGEOUT skipped (SwapFree=%" PRIu64 " KiB < 4096 KiB)\n",
+               swap_free_kib);
+    }
 
     /* 19c (Fable Minor 2 + DS-Arena A1): Inject /proc/self/pagemap pread -EIO during stitch_split_folio
      * (reverse rb_fail) -> MUST NOT overwrite SSD with corrupt zeros (prior materialized pattern stays
@@ -3018,6 +3136,7 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
     char path_c[512];
     snprintf(path_c, sizeof(path_c), "%s/fi19c_pagemap_eio.bin", dir);
     unlink(path_c);
+    fi_track_path(path_c);
     const uint64_t c_pages = 32, c_budget = 16;
     const uint64_t prior_seed = 0x19C5EEDULL;
     tier_arena_config_t cfg_c = {
@@ -3085,9 +3204,10 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
           failed_pg, bc_chk[failed_pg * wpp], pf_tag);
     tier_arena_destroy(c_chk);
     unlink(path_c);
+    fi_clear_tracked_paths();
 
-    printf("  [PASS] FI-19 (R3 M-1/Min2/Adv#3): COPY+MOVE MADV_PAGEOUT (sw=%d/%d eop=%d pin=%d) + pagemap -EIO (pg=%" PRIu64 " hits=%d, SSD prior intact, rc=%d)\n",
-           sw_a, sw_b, eop_hits, b_pin_hits, failed_pg, pm_eio_hits, drc_c);
+    printf("  [PASS] FI-19 (R3 M-1/Min2/Adv#3): COPY+MOVE MADV_PAGEOUT (sw=%d/%d mc0=%d/%d eop=%d pin=%d) + pagemap -EIO (pg=%" PRIu64 " hits=%d, SSD prior intact, rc=%d)\n",
+           sw_a, sw_b, mc0_a, mc0_b, eop_hits, b_pin_hits, failed_pg, pm_eio_hits, drc_c);
 }
 
 /* FI-20 (DS-Arena R4 Major): Partial/failed unmap_range_verified() inside evict_victim_wp_copy_fallback()
@@ -3105,6 +3225,7 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     char path_a[512];
     snprintf(path_a, sizeof(path_a), "%s/fi20a_copyslot_partial_unmap.bin", dir);
     unlink(path_a);
+    fi_track_path(path_a);
     const uint64_t a_pages = 32, a_budget = 16;
     tier_arena_config_t cfg_a = {
         .backing_path = path_a,
@@ -3124,7 +3245,9 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     uint64_t *ba = (uint64_t *)tier_arena_base(a);
     atomic_store(&fi_move_arena_lo, (uint64_t)(uintptr_t)ba);
     atomic_store(&fi_move_arena_hi, (uint64_t)(uintptr_t)ba + a_pages * page_size);
-    for (uint64_t p = 0; p < 12; p++) fill_folio_16sp(ba + p * wpp, wpp, p, 0x20A0ULL, 0);
+    /* Fill 8 pages (< L1 budget = 16 - 4 L1.5 pages) so page 0 stays resident in L1
+     * until the pin/partial-unmap/pwrite fault injectors are armed. */
+    for (uint64_t p = 0; p < 8; p++) fill_folio_16sp(ba + p * wpp, wpp, p, 0x20A0ULL, 0);
 
     atomic_store(&fi_move_pin_ebusy_addr, (uint64_t)(uintptr_t)ba);
     atomic_store(&fi_madvise_partial_addr, (uint64_t)(uintptr_t)ba);
@@ -3132,7 +3255,12 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     atomic_store(&fi_pwrite_sync_permanent, 1);
 
     /* Drive eviction pressure onto pinned page 0 while partial unmap + pwrite -EIO are armed! */
-    for (uint64_t p = 12; p < a_pages; p++) fill_folio_16sp(ba + p * wpp, wpp, p, 0x20A0ULL, 0);
+    for (uint64_t p = 8; p < a_pages; p++) fill_folio_16sp(ba + p * wpp, wpp, p, 0x20A0ULL, 0);
+    tier_arena_stats_t st_20a;
+    tier_arena_get_stats(a, &st_20a);
+    CHECK(st_20a.l15_dram_bytes > 0 && st_20a.l15_puts > 0,
+          "M4 vacuous FI-20a: expected active L1.5 pool (dram=%" PRIu64 " puts=%" PRIu64 ")",
+          st_20a.l15_dram_bytes, st_20a.l15_puts);
     int ev_blocked = tier_arena_evict_all(a);
     CHECK(ev_blocked == -EIO, "FI-20a REGRESSION: evict_all returned %d while partial unmap blocked!", ev_blocked);
     int a_madv_hits = atomic_load(&fi_madvise_partial_hits);
@@ -3161,6 +3289,7 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     }
     tier_arena_destroy(a_chk);
     unlink(path_a);
+    fi_clear_tracked_paths();
 
     /* 20a2: MOVE copy-slot double-fail (l15_budget_pct=0 + pwrite_sync -EIO + partial unmap) ->
      * retains copy_slot in Q_RESCUE with FL_GHOST_MAPPED! */
@@ -3168,6 +3297,7 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     char path_a2[512];
     snprintf(path_a2, sizeof(path_a2), "%s/fi20a2_copyslot_rescue_ghost.bin", dir);
     unlink(path_a2);
+    fi_track_path(path_a2);
     tier_arena_config_t cfg_a2 = cfg_a;
     cfg_a2.backing_path = path_a2;
     cfg_a2.l15_budget_pct = 0;
@@ -3193,6 +3323,7 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     verify_folio_16sp(ba2, wpp, 0, 0x20A2ULL, "FI-20a2 copy-slot Q_RESCUE+ghost post-unblock");
     CHECK(tier_arena_destroy_checked(a2) == 0, "fi20a2 destroy_checked failed");
     unlink(path_a2);
+    fi_clear_tracked_paths();
 
     /* 20b: MOVE NO-SLOT path (copy_slot < 0 via exhausted full_bm + fi_copy_iobuf_enomem) ->
      * persist_dirty_buf() runs BEFORE unmap_range_verified(), pwrite_sync returns -EIO so L1.5 holds
@@ -3205,6 +3336,7 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     char path_b[512];
     snprintf(path_b, sizeof(path_b), "%s/fi20b_noslot_l15_partial_unmap.bin", dir);
     unlink(path_b);
+    fi_track_path(path_b);
     const uint64_t b_pages = 128, b_budget = 24;
     const uint64_t target_pg = 77;
     tier_arena_config_t cfg_b = {
@@ -3305,6 +3437,7 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     verify_folio_16sp(bb_chk + target_pg * wpp, wpp, target_pg, 0x20B0ULL, "FI-20b no-slot reopen target_pg");
     tier_arena_destroy(b_chk);
     unlink(path_b);
+    fi_clear_tracked_paths();
 
     /* 20c: COPY evict_clean_one_copy() partial unmap -> marks FL_GHOST_MAPPED so demand read reloads
      * materialized SSD pattern (NEVER zero-fills dropped subpages!). */
@@ -3312,6 +3445,7 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
     char path_c[512];
     snprintf(path_c, sizeof(path_c), "%s/fi20c_copy_clean_partial_unmap.bin", dir);
     unlink(path_c);
+    fi_track_path(path_c);
     const uint64_t c_seed = 0x20C5EEDULL;
     tier_arena_config_t cfg_c = {
         .backing_path = path_c,
@@ -3350,12 +3484,371 @@ static void test_fi20_r4_wp_copy_partial_unmap_no_loss(const char *dir) {
            a_madv_hits, a2_madv_hits, b_pw_seq, b_madv_seq, c_madv_hits);
 }
 
+/* ---------------- FI-21 Helpers & Phase 1 (v0.1.1) Regressions ---------------- */
+struct fi21_writer_arg {
+    volatile uint64_t *ptr;
+    uint64_t val;
+    _Atomic int done;
+};
+
+static void *fi21_writer_thread(void *arg) {
+    struct fi21_writer_arg *w = (struct fi21_writer_arg *)arg;
+    *w->ptr = w->val;
+    atomic_store(&w->done, 1);
+    return NULL;
+}
+
+static void *fi21_release_wcqe_thread(void *arg) {
+    (void)arg;
+    usleep(50000);
+    atomic_store(&fi_hold_write_cqe, 0);
+    return NULL;
+}
+
+static uint64_t fi21_read_disk_u64(const char *path, off_t byte_off) {
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0, "fi21 open(%s) failed: %s", path, strerror(errno));
+    uint64_t v = 0;
+    ssize_t n = __real_pread(fd, &v, sizeof(v), byte_off);
+    close(fd);
+    CHECK(n == (ssize_t)sizeof(v), "fi21 pread(%s) short: %zd", path, n);
+    return v;
+}
+
+/* FI-21 (Phase 1 v0.1.1): C1 (COPY + MOVE dirty-L1.5 writable-ghost WP enforcement),
+ * M1 (zero-FI COPY hole + PG_CLEANING hole split-brain), M2 (handle_wp_move ENOMEM wake),
+ * M3 (K=2 init pre-existing file preservation + zero leak), M5 (cancelled WB no wake storm),
+ * BUG-arch-2 (COPY PG_CLEANING partial 4K hole), BUG-arena-7b (COPY queue placement). */
+static void test_fi21_phase1_c1_m1_m2_m3_m5(const char *dir) {
+    g_current_test = "FI-21_phase1_c1_m1_m2_m3_m5";
+    alarm(60);
+    const size_t page_size = 65536;
+    const size_t wpp = page_size / sizeof(uint64_t);
+
+    /* 21a (C1): COPY write-intent partial UFFDIO_COPY (arm_wp=0) + madvise fail MUST arm WP on ghost! */
+    {
+        fi_reset_all();
+        char path[512];
+        snprintf(path, sizeof(path), "%s/fi21a_c1_copy.bin", dir);
+        unlink(path);
+        fi_track_path(path);
+        tier_arena_config_t cfg = {
+            .backing_path = path, .num_pages = 8, .page_size = page_size,
+            .dram_budget_pages = 4, .policy = PRED_POLICY_NONE, .io_queue_depth = 8,
+            .init_pattern_seed = 0x1111222233334444ULL, .materialize_pattern = 1,
+            .unlink_on_close = 0, .engine_mode = TIER_ENGINE_COPY, .num_shards = 1,
+        };
+        tier_arena_t *a = NULL;
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21a create failed");
+        uint8_t *base = (uint8_t *)tier_arena_base(a);
+        atomic_store(&fi_copy_mid_enomem_left, 1);
+        atomic_store(&fi_madv_range_lo, (uint64_t)(uintptr_t)base);
+        atomic_store(&fi_madv_range_hi, (uint64_t)(uintptr_t)base + page_size);
+
+        const uint64_t expected = 0xCAFEBABE11112222ULL;
+        struct fi21_writer_arg warg = {.ptr = (volatile uint64_t *)base, .val = expected, .done = 0};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, fi21_writer_thread, &warg) == 0, "fi21a pthread_create failed");
+        /* While madvise fails, writer MUST remain WP-trapped (never commit into unprotected ghost!). */
+        usleep(40000);
+        CHECK(atomic_load(&fi_copy_mid_enomem_hits) >= 1 && atomic_load(&fi_madv_range_hits) >= 1,
+              "vacuous fi21a: copy_mid=%d madv=%d",
+              atomic_load(&fi_copy_mid_enomem_hits), atomic_load(&fi_madv_range_hits));
+        CHECK(atomic_load(&warg.done) == 0,
+              "C1 REGRESSION (21a): writer committed into half-mapped COPY ghost without WP!");
+        atomic_store(&fi_madv_range_lo, 0);
+        atomic_store(&fi_madv_range_hi, 0);
+        CHECK(pthread_join(th, NULL) == 0 && atomic_load(&warg.done) == 1, "fi21a writer join failed");
+        CHECK(tier_arena_evict_all(a) == 0, "fi21a evict_all failed");
+        CHECK(tier_arena_destroy_checked(a) == 0, "fi21a destroy_checked failed");
+        uint64_t on_disk = fi21_read_disk_u64(path, 0);
+        CHECK(on_disk == expected, "C1 REGRESSION (21a): disk=0x%" PRIx64 " exp=0x%" PRIx64, on_disk, expected);
+        unlink(path);
+        fi_clear_tracked_paths();
+    }
+
+    /* 21b (C1): MOVE dirty-L1.5 promotion forward rb_failed + madvise fail MUST arm WP on ghost! */
+    {
+        fi_reset_all();
+        char path[512];
+        snprintf(path, sizeof(path), "%s/fi21b_c1_move_l15.bin", dir);
+        unlink(path);
+        fi_track_path(path);
+        tier_arena_config_t cfg = {
+            .backing_path = path, .num_pages = 64, .page_size = page_size,
+            .dram_budget_pages = 32, .policy = PRED_POLICY_NONE, .io_queue_depth = 16,
+            .init_pattern_seed = 0x5555666677778888ULL, .materialize_pattern = 1,
+            .unlink_on_close = 0, .engine_mode = TIER_ENGINE_MOVE, .num_shards = 1,
+            .l15_budget_pct = 50,
+        };
+        tier_arena_t *a = NULL;
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21b create failed");
+        uint8_t *base = (uint8_t *)tier_arena_base(a);
+        const uint64_t v1 = 0x1111222233334444ULL, v2 = 0xDEAD7777BEEF8888ULL;
+        *(volatile uint64_t *)base = v1;
+        for (uint64_t p = 1; p <= 20; p++) *(volatile uint64_t *)(base + p * page_size) = 0xABC00000ULL + p;
+        tier_arena_stats_t st;
+        tier_arena_get_stats(a, &st);
+        CHECK(st.l15_puts >= 1 && st.ssd_writes == 0, "vacuous fi21b: expected dirty page 0 in L1.5");
+
+        atomic_store(&fi_move_arena_lo, (uint64_t)(uintptr_t)base);
+        atomic_store(&fi_move_arena_hi, (uint64_t)(uintptr_t)base + 64u * page_size);
+        atomic_store(&fi_move_mid_dir, 1);
+        atomic_store(&fi_move_mid_enomem_left, 1);
+        atomic_store(&fi_move_rb_fail_left, 1);
+        atomic_store(&fi_madv_range_lo, (uint64_t)(uintptr_t)base);
+        atomic_store(&fi_madv_range_hi, (uint64_t)(uintptr_t)base + page_size);
+
+        struct fi21_writer_arg warg = {.ptr = (volatile uint64_t *)base, .val = v2, .done = 0};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, fi21_writer_thread, &warg) == 0, "fi21b pthread_create failed");
+        usleep(40000);
+        CHECK(atomic_load(&fi_move_rb_fail_hits) >= 1 && atomic_load(&fi_madv_range_hits) >= 1,
+              "vacuous fi21b: rb_fail=%d madv=%d",
+              atomic_load(&fi_move_rb_fail_hits), atomic_load(&fi_madv_range_hits));
+        CHECK(atomic_load(&warg.done) == 0,
+              "C1 REGRESSION (21b): writer committed V2 into un-WP'd MOVE L1.5 ghost!");
+        atomic_store(&fi_madv_range_lo, 0);
+        atomic_store(&fi_madv_range_hi, 0);
+        CHECK(pthread_join(th, NULL) == 0 && atomic_load(&warg.done) == 1, "fi21b writer join failed");
+        CHECK(tier_arena_evict_all(a) == 0, "fi21b evict_all failed");
+        CHECK(tier_arena_destroy_checked(a) == 0, "fi21b destroy_checked failed");
+        uint64_t on_disk = fi21_read_disk_u64(path, 0);
+        CHECK(on_disk == v2, "C1 REGRESSION (21b): disk=0x%" PRIx64 " (stale V1=0x%" PRIx64 " exp V2=0x%" PRIx64 ")",
+              on_disk, v1, v2);
+        unlink(path);
+        fi_clear_tracked_paths();
+    }
+
+    /* 21c (M1 + M5 + BUG-arch-2): Zero-FI COPY hole, PG_CLEANING hole, cancelled WB no wake storm, partial hole! */
+    {
+        /* (i) Zero-FI COPY whole-folio MADV_DONTNEED must NOT overwrite V1 on NVMe with zeros. */
+        fi_reset_all();
+        char path[512];
+        snprintf(path, sizeof(path), "%s/fi21c_copy_hole.bin", dir);
+        unlink(path);
+        fi_track_path(path);
+        tier_arena_config_t cfg = {
+            .backing_path = path, .num_pages = 16, .page_size = page_size,
+            .dram_budget_pages = 8, .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0,
+            .io_queue_depth = 16, .unlink_on_close = 0, .engine_mode = TIER_ENGINE_COPY, .num_shards = 1,
+        };
+        tier_arena_t *a = NULL;
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21c-i create failed");
+        uint8_t *base = (uint8_t *)tier_arena_base(a);
+        const uint64_t v1 = 0xA1A2A3A4B1B2B3B4ULL;
+        *(volatile uint64_t *)base = v1;
+        CHECK(tier_arena_evict_all(a) == 0, "fi21c-i evict V1 failed");
+        *(volatile uint64_t *)base = 0x2222000000000000ULL;
+        CHECK(__real_madvise(base, page_size, MADV_DONTNEED) == 0, "fi21c-i madvise failed");
+        for (uint64_t p = 1; p < 7; p++) *(volatile uint64_t *)(base + p * page_size) = 0x2222ULL + p;
+        usleep(30000);
+        uint64_t rf = *(volatile uint64_t *)base;
+        CHECK(tier_arena_destroy_checked(a) == 0, "fi21c-i destroy failed");
+        uint64_t dv = fi21_read_disk_u64(path, 0);
+        CHECK(rf == v1 && dv == v1, "M1 REGRESSION (21c-i): rf=0x%" PRIx64 " disk=0x%" PRIx64 " exp=0x%" PRIx64, rf, dv, v1);
+
+        /* (ii) PG_CLEANING whole-folio hole + re-fault: must wait for WB CQE and reload V2 (RAM==SSD==V2). */
+        fi_reset_all();
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21c-ii create failed");
+        base = (uint8_t *)tier_arena_base(a);
+        atomic_store(&fi_hold_write_cqe, 1);
+        const uint64_t v2 = 0xBBBBCCCCDDDDEEEEULL;
+        *(volatile uint64_t *)base = v2;
+        for (uint64_t p = 1; p < 7; p++) *(volatile uint64_t *)(base + p * page_size) = 0x3333ULL + p;
+        usleep(70000);
+        CHECK(atomic_load(&fi_held_wcqe_valid) == 1, "vacuous fi21c-ii: expected held WB CQE");
+        CHECK(__real_madvise(base, page_size, MADV_DONTNEED) == 0, "fi21c-ii madvise failed");
+        pthread_t rel_th;
+        CHECK(pthread_create(&rel_th, NULL, fi21_release_wcqe_thread, NULL) == 0, "fi21c-ii rel thread failed");
+        uint64_t ram_v = *(volatile uint64_t *)base;
+        CHECK(pthread_join(rel_th, NULL) == 0, "fi21c-ii join failed");
+        CHECK(tier_arena_destroy_checked(a) == 0, "fi21c-ii destroy failed");
+        uint64_t disk_v = fi21_read_disk_u64(path, 0);
+        CHECK(ram_v == v2 && disk_v == v2,
+              "M1 REGRESSION (21c-ii): PG_CLEANING hole split-brain ram=0x%" PRIx64 " disk=0x%" PRIx64 " exp=0x%" PRIx64,
+              ram_v, disk_v, v2);
+
+        /* (iii) M5: Cancelled WB (PG_RESIDENT_DIRTY+FL_WB_IN_FLIGHT) + whole-folio hole -> NO wake storm! */
+        fi_reset_all();
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21c-iii create failed");
+        base = (uint8_t *)tier_arena_base(a);
+        atomic_store(&fi_hold_write_cqe, 1);
+        for (uint64_t p = 0; p < 7; p++) *(volatile uint64_t *)(base + p * page_size) = 0x6600ULL + p;
+        usleep(70000);
+        CHECK(atomic_load(&fi_held_wcqe_valid) == 1, "vacuous fi21c-iii: expected held WB CQE");
+        *(volatile uint64_t *)base = 0x6699ULL; /* Cancel PG_CLEANING -> PG_RESIDENT_DIRTY */
+        CHECK(__real_madvise(base, page_size, MADV_DONTNEED) == 0, "fi21c-iii madvise failed");
+        atomic_store(&fi_count_wake_addr, (uint64_t)(uintptr_t)base);
+        atomic_store(&fi_count_wake_hits, 0);
+        CHECK(pthread_create(&rel_th, NULL, fi21_release_wcqe_thread, NULL) == 0, "fi21c-iii rel thread failed");
+        volatile uint64_t sink = *(volatile uint64_t *)base;
+        (void)sink;
+        CHECK(pthread_join(rel_th, NULL) == 0, "fi21c-iii join failed");
+        int wakes = atomic_load(&fi_count_wake_hits);
+        CHECK(wakes <= 8, "M5 REGRESSION (21c-iii): unmapped UFFDIO_WAKE storm=%d!", wakes);
+        CHECK(tier_arena_destroy_checked(a) == 0, "fi21c-iii destroy failed");
+
+        /* (iv) BUG-arch-2: Partial 4 KiB hole during PG_CLEANING promotes dirty so sp0 stays zero on reopen! */
+        fi_reset_all();
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21c-iv create failed");
+        base = (uint8_t *)tier_arena_base(a);
+        atomic_store(&fi_hold_write_cqe, 1);
+        *(volatile uint64_t *)(base + 0) = v2;
+        *(volatile uint64_t *)(base + 4096) = ~v2;
+        for (uint64_t p = 1; p < 7; p++) *(volatile uint64_t *)(base + p * page_size) = 0x4444ULL + p;
+        usleep(70000);
+        CHECK(atomic_load(&fi_held_wcqe_valid) == 1, "vacuous fi21c-iv: expected held WB CQE");
+        CHECK(__real_madvise(base, 4096u, MADV_DONTNEED) == 0, "fi21c-iv partial madvise failed");
+        uint64_t sp0_z = *(volatile uint64_t *)base;
+        CHECK(sp0_z == 0ULL, "fi21c-iv sp0 not zeroed");
+        atomic_store(&fi_hold_write_cqe, 0);
+        usleep(50000);
+        CHECK(tier_arena_evict_all(a) == 0 && tier_arena_destroy_checked(a) == 0, "fi21c-iv close failed");
+        CHECK(fi21_read_disk_u64(path, 0) == 0ULL && fi21_read_disk_u64(path, 4096) == ~v2,
+              "BUG-arch-2 REGRESSION (21c-iv): partial hole in PG_CLEANING resurrected pre-hole bytes!");
+        unlink(path);
+        fi_clear_tracked_paths();
+    }
+
+    /* 21d (M2): MOVE handle_wp_move transient UFFDIO_WRITEPROTECT(0) -ENOMEM MUST NOT deadlock writer! */
+    {
+        fi_reset_all();
+        char path[512];
+        snprintf(path, sizeof(path), "%s/fi21d_m2_wp_move.bin", dir);
+        unlink(path);
+        fi_track_path(path);
+        tier_arena_config_t cfg = {
+            .backing_path = path, .num_pages = 8, .page_size = page_size,
+            .dram_budget_pages = 2, .policy = PRED_POLICY_NONE, .io_queue_depth = 8,
+            .unlink_on_close = 1, .engine_mode = TIER_ENGINE_MOVE, .num_shards = 1,
+        };
+        tier_arena_t *a = NULL;
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21d create failed");
+        uint8_t *base = (uint8_t *)tier_arena_base(a);
+        atomic_store(&fi_move_arena_lo, (uint64_t)(uintptr_t)base);
+        atomic_store(&fi_move_arena_hi, (uint64_t)(uintptr_t)base + 8u * page_size);
+        *(volatile uint64_t *)(base + 0) = 0x1111ULL;
+        *(volatile uint64_t *)(base + page_size) = 0x2222ULL;
+
+        atomic_store(&fi_move_pin_ebusy_addr, (uint64_t)(uintptr_t)base);
+        atomic_store(&fi_wp_arm_pagemap_skip_addr, (uint64_t)(uintptr_t)base);
+        atomic_store(&fi_wp_disarm_enomem_left, 2); /* #1 fallback, #2 handle_wp_move */
+        *(volatile uint64_t *)(base + 2u * page_size) = 0x3333ULL;
+        CHECK(atomic_load(&fi_wp_disarm_enomem_hits) == 1,
+              "vacuous fi21d: expected 1 fallback wp_disarm hit, got %d",
+              atomic_load(&fi_wp_disarm_enomem_hits));
+        atomic_store(&fi_move_pin_ebusy_addr, 0);
+
+        struct fi21_writer_arg warg = {.ptr = (volatile uint64_t *)base, .val = 0x777788889999AAAAULL, .done = 0};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, fi21_writer_thread, &warg) == 0, "fi21d pthread_create failed");
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 2;
+        CHECK(pthread_timedjoin_np(th, NULL, &ts) == 0 && atomic_load(&warg.done) == 1,
+              "M2 REGRESSION (21d): handle_wp_move stranded writer on transient ENOMEM!");
+        CHECK(atomic_load(&fi_wp_disarm_enomem_hits) == 2, "vacuous fi21d: expected 2nd wp_disarm hit");
+        CHECK(*(volatile uint64_t *)base == 0x777788889999AAAAULL, "fi21d write lost");
+        tier_arena_destroy(a);
+        fi_clear_tracked_paths();
+    }
+
+    /* 21e (M3): K=2 init failure MUST preserve pre-existing user file AND unlink newly created file! */
+    {
+        fi_reset_all();
+        char path_a[512], path_b[512];
+        snprintf(path_a, sizeof(path_a), "%s/fi21e_precious.dat", dir);
+        snprintf(path_b, sizeof(path_b), "%s/fi21e_new_persist.bin", dir);
+        unlink(path_a);
+        unlink(path_b);
+        fi_track_path(path_a);
+        fi_track_path(path_b);
+
+        const char *secret = "PRECIOUS_EXISTING_USER_DATASET_DO_NOT_DELETE";
+        int fd = open(path_a, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        CHECK(fd >= 0, "fi21e open precious failed");
+        CHECK(__real_write(fd, secret, strlen(secret)) == (ssize_t)strlen(secret), "fi21e write failed");
+        close(fd);
+
+        atomic_store(&fi_pred_fail_on_call, 2);
+        tier_arena_config_t cfg_a = {
+            .backing_path = path_a, .num_pages = 64, .page_size = page_size,
+            .dram_budget_pages = 16, .unlink_on_close = 1, .engine_mode = TIER_ENGINE_MOVE, .num_shards = 2,
+        };
+        tier_arena_t *a = NULL;
+        CHECK(tier_arena_create(&cfg_a, &a) == -ENOMEM && a == NULL, "fi21e-a expected -ENOMEM");
+        struct stat st_a;
+        CHECK(stat(path_a, &st_a) == 0 && (size_t)st_a.st_size == strlen(secret),
+              "M3 REGRESSION (21e-a): pre-existing user file was truncated or deleted on failed K=2 init!");
+        char rbuf[64] = {0};
+        fd = open(path_a, O_RDONLY);
+        CHECK(fd >= 0 && __real_pread(fd, rbuf, strlen(secret), 0) == (ssize_t)strlen(secret) &&
+              strcmp(rbuf, secret) == 0, "M3 REGRESSION (21e-a): pre-existing file bytes altered!");
+        close(fd);
+        unlink(path_a);
+
+        fi_reset_all();
+        atomic_store(&fi_pred_fail_on_call, 2);
+        tier_arena_config_t cfg_b = cfg_a;
+        cfg_b.backing_path = path_b;
+        cfg_b.unlink_on_close = 0;
+        CHECK(tier_arena_create(&cfg_b, &a) == -ENOMEM && a == NULL, "fi21e-b expected -ENOMEM");
+        struct stat st_b;
+        CHECK(stat(path_b, &st_b) != 0 && errno == ENOENT,
+              "M3 REGRESSION (21e-b): newly created persistent file leaked after failed K=2 init!");
+        fi_clear_tracked_paths();
+    }
+
+    /* 21f (BUG-arena-7b): COPY demand pages enter Q_CLEAN_GUARD, speculative prefetches enter Q_CLEAN_OLD. */
+    {
+        fi_reset_all();
+        char path[512];
+        snprintf(path, sizeof(path), "%s/fi21f_copy_lru.bin", dir);
+        unlink(path);
+        fi_track_path(path);
+        tier_arena_config_t cfg = {
+            .backing_path = path, .num_pages = 8, .page_size = page_size,
+            .dram_budget_pages = 3, .policy = PRED_POLICY_READAHEAD, .max_prefetch_depth = 1,
+            .io_queue_depth = 8, .materialize_pattern = 1, .init_pattern_seed = 0x42ULL,
+            .unlink_on_close = 1, .engine_mode = TIER_ENGINE_COPY, .num_shards = 1,
+        };
+        tier_arena_t *a = NULL;
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "fi21f create failed");
+        uint8_t *base = (uint8_t *)tier_arena_base(a);
+        /* Fault 0 -> 0 in Q_CLEAN_GUARD, prefetch 1 in Q_CLEAN_OLD (2/3 resident).
+         * Fault 7 (last page: no prefetch -> 3/3 resident: guard=[0,7], old=[1]).
+         * Fault 6 (prefetch 7 already resident -> forces 1 eviction): MUST evict old=[1], NOT guard=[0]! */
+        volatile uint64_t sink = *(volatile uint64_t *)(base + 0 * page_size);
+        usleep(20000);
+        sink ^= *(volatile uint64_t *)(base + 7 * page_size);
+        sink ^= *(volatile uint64_t *)(base + 6 * page_size);
+        tier_arena_stats_t sb, sa;
+        tier_arena_get_stats(a, &sb);
+        sink ^= *(volatile uint64_t *)(base + 0 * page_size);
+        tier_arena_get_stats(a, &sa);
+        CHECK(sa.demand_missing_faults == sb.demand_missing_faults,
+              "BUG-arena-7b REGRESSION (21f): COPY evicted demand page 0 before untouched prefetch page 1!");
+        sink ^= *(volatile uint64_t *)(base + 1 * page_size);
+        (void)sink;
+        tier_arena_get_stats(a, &sb);
+        CHECK(sb.demand_missing_faults == sa.demand_missing_faults + 1u,
+              "vacuous 21f: expected untouched prefetch page 1 to have been evicted");
+        tier_arena_destroy(a);
+        fi_clear_tracked_paths();
+    }
+
+    (void)wpp;
+    printf("  [PASS] FI-21 (v0.1.1 C1/M1/M2/M3/M5/arch-2/7b): ghost-WP, COPY holes, WP-move wake, K=2 init safety, 0 wake storm\n");
+}
+
 int main(int argc, char **argv) {
     char default_dir[384];
     const char *dir = (argc > 1) ? argv[1] : nvfolio_default_cache_dir(default_dir, sizeof(default_dir));
     const char *only = (argc > 2) ? argv[2] : NULL;
     mkdir(dir, 0755);
 
+    atexit(fi_cleanup_atexit);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_watchdog;
@@ -3383,9 +3876,10 @@ int main(int argc, char **argv) {
     RUN_FI("FI-18", test_fi18_m6_persist_rescued_dirty_fail);
     RUN_FI("FI-19", test_fi19_r3_madv_pageout_and_pagemap_eio);
     RUN_FI("FI-20", test_fi20_r4_wp_copy_partial_unmap_no_loss);
+    RUN_FI("FI-21", test_fi21_phase1_c1_m1_m2_m3_m5);
 #undef RUN_FI
     alarm(0);
     fi_wcqe_free_buffers();
-    printf("ALL 20 FAULT-INJECTION GATES PASSED.\n");
+    printf("ALL 21 FAULT-INJECTION GATES PASSED.\n");
     return 0;
 }

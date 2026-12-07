@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets
 
 \* Wave 2 Non-Atomic Recovery, Re-Entrancy, Hole-Punch, Ghost-Budget & Heap-Rescue Spec
-\* for /data/code/infra/memtier. Complements MemTierWave2_BidirMove.tla by modeling seven
+\* for nvfolio. Complements MemTierWave2_BidirMove.tla by modeling seven
 \* adversarial cross-harness failure modes and their exact fixes:
 \*   1. M1  — Non-atomic demand fault + L1.5 spill re-entrancy (`handle_missing_move()` re-checks
 \*            `pageState[p]` after `move_alloc_full_guaranteed()` so nested `l15_spill_cb(p)`

@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 #include "io_engine.h"
-#include "test_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +20,7 @@
 
 struct io_engine {
     int ring_fd, fixed_file, ring_disabled, defer_taskrun, num_files;
+    uint32_t created_mask;
     uint32_t unlink_mask;
     int file_fds[IO_ENGINE_MAX_FILES];
     char *paths[IO_ENGINE_MAX_FILES];
@@ -34,7 +34,8 @@ struct io_engine {
     uint32_t *cq_head, *cq_tail, *cq_ring_mask;
     uint8_t *buf_base, *slot_in_use;
     int *free_stack, free_top;
-    struct __kernel_timespec timeout_ts; /* Stable storage for IORING_OP_TIMEOUT */
+    struct __kernel_timespec timeout_ts[4]; /* Stable ring storage for IORING_OP_TIMEOUT */
+    uint32_t timeout_idx;
     io_engine_stats_t stats;
 };
 
@@ -62,15 +63,14 @@ static inline void map_page_location(const io_engine_t *eng, uint64_t pg,
     *out_file_off = (local_st * sp + in_st) * (uint64_t)eng->page_size;
 }
 
-int io_engine_open_striped(const char *const *paths,
-                           int num_files,
-                           uint64_t num_pages,
-                           size_t page_size,
-                           uint32_t queue_depth,
-                           int unlink_on_close,
-                           int enable_defer_taskrun,
-                           int alloc_internal_pool,
-                           io_engine_t **out_eng) {
+int io_engine_open_striped_deferred(const char *const *paths,
+                                    int num_files,
+                                    uint64_t num_pages,
+                                    size_t page_size,
+                                    uint32_t queue_depth,
+                                    int enable_defer_taskrun,
+                                    int alloc_internal_pool,
+                                    io_engine_t **out_eng) {
     if (out_eng) *out_eng = NULL;
     if (!paths || !out_eng || num_files < 1 || num_files > IO_ENGINE_MAX_FILES ||
         num_pages == 0 || page_size < 4096 || (page_size % 4096) != 0 ||
@@ -100,12 +100,12 @@ int io_engine_open_striped(const char *const *paths,
     /* 128 KiB stripe unit matches typical NVMe max_hw_sectors_kb=128. */
     eng->stripe_pages = (page_size <= 65536u) ? (131072u / page_size) : 1u;
     eng->defer_taskrun = enable_defer_taskrun ? 1 : 0;
-    /* Track newly created files in unlink_mask so failure cleanup ONLY unlinks
-     * files created during this open, leaving pre-existing files untouched (M7). */
+    /* Track newly created files in created_mask & initial unlink_mask so failure cleanup
+     * ONLY unlinks files created during this open, leaving pre-existing files untouched (M3/M7). */
+    eng->created_mask = 0u;
     eng->unlink_mask = 0u;
 
     int err = -ENOMEM;
-    uint64_t total_stripes = (num_pages + eng->stripe_pages - 1u) / eng->stripe_pages;
     int base_fl = O_RDWR | O_DIRECT | O_CLOEXEC | O_NOFOLLOW;
 
     struct stat sts[IO_ENGINE_MAX_FILES];
@@ -120,6 +120,7 @@ int io_engine_open_striped(const char *const *paths,
         if (fd < 0 && errno == ENOENT) {
             fd = open(paths[i], base_fl | O_CREAT | O_EXCL, 0600);
             if (fd >= 0) {
+                eng->created_mask |= (1u << i);
                 eng->unlink_mask |= (1u << i);
             } else if (errno == EEXIST) {
                 fd = open(paths[i], base_fl);
@@ -190,30 +191,60 @@ int io_engine_open_striped(const char *const *paths,
         eng->free_top = (int)eng->pool_size;
     }
 
-    /* M7: Size/truncate/allocate backing files ONLY after all validations, duplicate-inode
-     * checks, io_uring setup, file registration, and pool allocations have succeeded! */
-    for (int i = 0; i < num_files; i++) {
-        uint64_t f_stripes = (total_stripes + (uint64_t)(num_files - 1 - i)) / (uint64_t)num_files;
-        if (f_stripes == 0) f_stripes = 1u;
-        uint64_t f_pages = (num_files == 1) ? num_pages : (f_stripes * eng->stripe_pages);
-        off_t f_bytes = (off_t)(f_pages * (uint64_t)page_size);
-        if (unlink_on_close && !(eng->unlink_mask & (1u << i))) {
-            /* Ephemeral arena reusing an existing path: zero stale bytes cleanly. */
-            if (ftruncate(eng->file_fds[i], 0) != 0) { err = -errno; goto fail; }
-        }
-        if (ftruncate(eng->file_fds[i], f_bytes) != 0) { err = -errno; goto fail; }
-        if (fallocate(eng->file_fds[i], 0, 0, f_bytes) != 0 && errno != EOPNOTSUPP) {
-            err = -errno; goto fail;
-        }
-    }
-
-    /* Open succeeded: commit final close-time unlink policy. */
-    eng->unlink_mask = unlink_on_close ? ((1u << num_files) - 1u) : 0u;
     *out_eng = eng;
     return 0;
 fail:
     io_engine_close(eng);
     return err;
+}
+
+int io_engine_commit_backing(io_engine_t *eng, int zero_existing) {
+    if (!eng) return -EINVAL;
+    uint64_t total_stripes = (eng->num_pages + eng->stripe_pages - 1u) / eng->stripe_pages;
+    for (int i = 0; i < eng->num_files; i++) {
+        uint64_t f_stripes =
+            (total_stripes + (uint64_t)(eng->num_files - 1 - i)) / (uint64_t)eng->num_files;
+        if (f_stripes == 0) f_stripes = 1u;
+        uint64_t f_pages = (eng->num_files == 1) ? eng->num_pages : (f_stripes * eng->stripe_pages);
+        off_t f_bytes = (off_t)(f_pages * (uint64_t)eng->page_size);
+        if (zero_existing && !(eng->created_mask & (1u << i))) {
+            /* Ephemeral arena reusing an existing path: zero stale bytes cleanly. */
+            if (ftruncate(eng->file_fds[i], 0) != 0) return -errno;
+        }
+        if (ftruncate(eng->file_fds[i], f_bytes) != 0) return -errno;
+        if (fallocate(eng->file_fds[i], 0, 0, f_bytes) != 0 && errno != EOPNOTSUPP) {
+            return -errno;
+        }
+    }
+    return 0;
+}
+
+void io_engine_set_unlink_on_close(io_engine_t *eng, int unlink_on_close) {
+    if (!eng) return;
+    eng->unlink_mask = unlink_on_close ? ((1u << eng->num_files) - 1u) : 0u;
+}
+
+int io_engine_open_striped(const char *const *paths,
+                           int num_files,
+                           uint64_t num_pages,
+                           size_t page_size,
+                           uint32_t queue_depth,
+                           int unlink_on_close,
+                           int enable_defer_taskrun,
+                           int alloc_internal_pool,
+                           io_engine_t **out_eng) {
+    io_engine_t *eng = NULL;
+    int rc = io_engine_open_striped_deferred(paths, num_files, num_pages, page_size, queue_depth,
+                                             enable_defer_taskrun, alloc_internal_pool, &eng);
+    if (rc != 0) return rc;
+    rc = io_engine_commit_backing(eng, unlink_on_close);
+    if (rc != 0) {
+        io_engine_close(eng);
+        return rc;
+    }
+    io_engine_set_unlink_on_close(eng, unlink_on_close);
+    *out_eng = eng;
+    return 0;
 }
 
 int io_engine_open(const char *path, uint64_t num_pages, size_t page_size,
@@ -416,12 +447,14 @@ int io_engine_arm_timeout_ms(io_engine_t *eng, uint32_t ms, uint64_t user_tag) {
     int err = 0;
     struct io_uring_sqe *sqe = acquire_sqe(eng, &err);
     if (!sqe) return err;
-    eng->timeout_ts.tv_sec = (long long)(ms / 1000u);
-    eng->timeout_ts.tv_nsec = (long long)(ms % 1000u) * 1000000LL;
+    struct __kernel_timespec *ts = &eng->timeout_ts[eng->timeout_idx & 3u];
+    eng->timeout_idx++;
+    ts->tv_sec = (long long)(ms / 1000u);
+    ts->tv_nsec = (long long)(ms % 1000u) * 1000000LL;
     memset(sqe, 0, sizeof(*sqe));
     sqe->opcode = IORING_OP_TIMEOUT;
     sqe->fd = -1;
-    sqe->addr = (uint64_t)(uintptr_t)&eng->timeout_ts;
+    sqe->addr = (uint64_t)(uintptr_t)ts;
     sqe->len = 1;
     sqe->user_data = user_tag;
     commit_sqe(eng);
@@ -496,6 +529,56 @@ int io_engine_sync(io_engine_t *eng) {
             if (errno == EINTR) continue;
             return -errno;
         }
+    }
+    return 0;
+}
+
+int memtier_materialize_fd(int fd, uint64_t num_pages, size_t page_size, uint64_t seed) {
+    if (fd < 0 || num_pages == 0 || page_size < 4096 || (page_size % 4096) != 0) return -EINVAL;
+
+    size_t chunk_pages = (4u * 1024u * 1024u) / page_size;
+    if (chunk_pages == 0) chunk_pages = 1;
+    if (chunk_pages > num_pages) chunk_pages = (size_t)num_pages;
+    size_t chunk_bytes = chunk_pages * page_size;
+
+    uint64_t *buf = NULL;
+    if (posix_memalign((void **)&buf, 4096, chunk_bytes) != 0) return -ENOMEM;
+
+    size_t wpp = page_size / sizeof(uint64_t);
+    for (uint64_t p = 0; p < num_pages; p += chunk_pages) {
+        uint64_t cnt = num_pages - p;
+        if (cnt > chunk_pages) cnt = chunk_pages;
+        for (uint64_t i = 0; i < cnt; i++) {
+            uint64_t pg = p + i;
+            uint64_t *dst = buf + i * wpp;
+            uint64_t tag = (pg ^ seed) * 0x9e3779b97f4a7c15ULL;
+            dst[0] = tag;
+            dst[1] = pg;
+            for (size_t w = 2; w + 1 < wpp; w++) dst[w] = tag ^ (uint64_t)w;
+            dst[wpp - 1] = ~tag;
+        }
+        size_t bytes = (size_t)cnt * page_size;
+        off_t off = (off_t)(p * (uint64_t)page_size);
+        size_t done = 0;
+        while (done < bytes) {
+            ssize_t wr = pwrite(fd, (uint8_t *)buf + done, bytes - done, off + (off_t)done);
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                int err = -errno;
+                free(buf);
+                return err;
+            }
+            if (wr == 0) { /* CE-14: prevent infinite loop on zero-byte write */
+                free(buf);
+                return -EIO;
+            }
+            done += (size_t)wr;
+        }
+    }
+    free(buf);
+    while (fdatasync(fd) != 0) {
+        if (errno == EINTR) continue;
+        return -errno;
     }
     return 0;
 }

@@ -6,6 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Predictive NVMe-backed memory arena (Wave 1A + Wave 2A/2B/2D):
  *   - Wave 2A: Bidirectional UFFDIO_MOVE physical-frame recycling (zero steady-state
@@ -129,5 +133,9 @@ void tier_arena_reset_stats(tier_arena_t *arena);
 int tier_arena_evict_all(tier_arena_t *arena);
 
 void tier_arena_get_stats(tier_arena_t *arena, tier_arena_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MEMTIER_TIER_ARENA_H */

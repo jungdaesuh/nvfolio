@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "predictor.h"
 
 #include <limits.h>
@@ -24,12 +27,14 @@
 #define SUBSTREAMS_PER_TID  4u
 #define SPATIAL_CAP_RADIUS  256ULL /* 16 MiB at 64 KiB folios */
 
-#define DCPT_SETS           16384u
+#define DCPT_SETS           8192u
 #define DCPT_WAYS           2u
 
 #define BINGO_AGT_SIZE      256u
-#define BINGO_PHT_SETS      8192u
+#define BINGO_PHT_SETS      4096u
 #define BINGO_PHT_WAYS      4u
+
+#define IGM2_MAX_SETS       8192u
 
 #define BANDIT_TILINGS      4u
 #define BANDIT_TILES        1024u
@@ -40,7 +45,11 @@
 #define RDP_SIZE            32768u
 #define OPTGEN_SIZE         4096u
 
-#define IGM4_MAX_PAGE       (1ULL << 40) /* 64 PiB at 64 KiB folios */
+#define EVICT_FLAG_LRU          1u
+#define EVICT_FLAG_PREFETCHABLE 2u
+#define EVICT_FLAG_DIRTY        4u
+#define EVICT_FLAG_VALID        8u
+
 #define MAX_OUT_INTERNAL    64u
 
 /* --- On-the-wire compact table entries --- */
@@ -80,28 +89,29 @@ typedef struct {
 
 _Static_assert(sizeof(bingo_pht_entry_t) == 32, "bingo_pht_entry_t must be 32 bytes");
 
+/* 4-way 2-branch IGM-4 split into hot primary (48B/set: tag_meta + full 64-bit next_a)
+ * and cold secondary (32B/set: full 64-bit next_b, untouched when cb == 0).
+ * 48 % 64 == 48 and sizeof(tag_meta) == 16, so 64B-aligned tables guarantee tag_meta[4]
+ * never crosses a 64B cache line while keeping the hot L3 working set at 6 MiB! */
 typedef struct {
-    uint32_t tag_meta;   /* [31:8] 24-bit tag | [7:5] conf_a | [4:2] conf_b | [1] wr_a | [0] wr_b */
-    uint8_t  next_a[5];  /* 40-bit primary successor */
-    uint8_t  next_b[5];  /* 40-bit secondary branch successor */
-    uint8_t  lru_reuse;  /* [7:6] 2-bit LRU rank | [5:0] quantized reuse hint */
-    uint8_t  flags;      /* [0] valid, [1] order2 */
-} igm4_entry_t; /* 16 bytes -> 4 ways = 64 bytes = 1 cache line */
+    uint32_t tag_meta[4]; /* [31:8] 24-bit tag | [7:5] ca (0=empty) | [4:2] cb | [1:0] lru */
+    uint64_t next_a[4];   /* Full 64-bit primary successor ([0, INT64_MAX)) */
+} igm4_pri_set_t; /* 48 bytes exact */
 
-_Static_assert(sizeof(igm4_entry_t) == 16, "igm4_entry_t must be 16 bytes");
-
-typedef struct {
-    igm4_entry_t way[4];
-} igm4_set_t; /* 64 bytes exact */
-
-_Static_assert(sizeof(igm4_set_t) == 64, "igm4_set_t must be 1 cache line");
+_Static_assert(sizeof(igm4_pri_set_t) == 48, "igm4_pri_set_t must be 48 bytes");
 
 typedef struct {
-    uint64_t page_tag;      /* [63:4] page index (if valid) | [3] valid | [2] dirty | [1] prefetchable | [0] rsv */
+    uint64_t next_b[4];   /* Full 64-bit secondary branch successor (cold; only accessed when cb > 0) */
+} igm4_sec_set_t; /* 32 bytes exact */
+
+_Static_assert(sizeof(igm4_sec_set_t) == 32, "igm4_sec_set_t must be 32 bytes");
+
+typedef struct {
+    uint64_t page_idx;      /* Exact untruncated page index in [0, INT64_MAX) */
     uint32_t last_quantum;  /* Logical quantum of last touch */
     uint16_t est_reuse_q;   /* EWMA reuse distance in quanta (0..65535) */
     uint8_t  hit_count;     /* Saturating access count (aged on global epoch) */
-    uint8_t  lru_flag;      /* 2-way MRU marker */
+    uint8_t  flags;         /* [3] valid | [2] dirty | [1] prefetchable | [0] lru */
 } evict_entry_t; /* 16 bytes */
 
 _Static_assert(sizeof(evict_entry_t) == 16, "evict_entry_t must be 16 bytes");
@@ -186,11 +196,13 @@ struct predictor {
     bingo_agt_t *bingo_agt;       /* BINGO_AGT_SIZE */
     bingo_pht_entry_t *bingo_pht; /* BINGO_PHT_SETS * BINGO_PHT_WAYS */
 
-    /* Tier 3: Cache-line-aligned 4-way 2-branch Irregular Graph */
+    /* Tier 3: Split hot/cold full 64-bit 4-way 2-branch Irregular Graph */
     uint32_t igm1_mask;
     uint32_t igm2_mask;
-    igm4_set_t *igm1_table;
-    igm4_set_t *igm2_table;
+    igm4_pri_set_t *igm1_table;
+    igm4_sec_set_t *igm1_sec;
+    igm4_pri_set_t *igm2_table;
+    igm4_sec_set_t *igm2_sec;
 
     /* Tier 4: Pythia-inspired 4-tiling SARSA Bandit Q-table */
     int16_t *bandit_q; /* BANDIT_TILINGS * BANDIT_TILES * BANDIT_ARMS */
@@ -290,20 +302,11 @@ static inline uint64_t abs_diff_u64(uint64_t a, uint64_t b) {
     return a >= b ? (a - b) : (b - a);
 }
 
-static inline void pack_u40(uint8_t dst[5], uint64_t v) {
-    dst[0] = (uint8_t)(v & 0xffu);
-    dst[1] = (uint8_t)((v >> 8) & 0xffu);
-    dst[2] = (uint8_t)((v >> 16) & 0xffu);
-    dst[3] = (uint8_t)((v >> 24) & 0xffu);
-    dst[4] = (uint8_t)((v >> 32) & 0xffu);
-}
-
-static inline uint64_t unpack_u40(const uint8_t src[5]) {
-    return (uint64_t)src[0] |
-           ((uint64_t)src[1] << 8) |
-           ((uint64_t)src[2] << 16) |
-           ((uint64_t)src[3] << 24) |
-           ((uint64_t)src[4] << 32);
+static void *alloc_aligned64_zero(size_t bytes) {
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 64, bytes) != 0 || !ptr) return NULL;
+    memset(ptr, 0, bytes);
+    return ptr;
 }
 
 static inline void bloom_add(uint64_t bloom[2], uint64_t pg) {
@@ -360,6 +363,8 @@ static void dcpt_update_key(predictor_t *pred, uint64_t key_hash, int64_t next_d
                 if (e->timely1 < 15u) e->timely1++;
             } else if (e->d2 == nd) {
                 if (e->conf2 < 15u) e->conf2++;
+                /* Sustained secondary hits erode a saturated primary (prevents conf1==15 lock-in). */
+                if (e->conf2 >= 8u && e->conf1 > 1u) e->conf1--;
                 if (e->timely2 < 15u) e->timely2++;
                 if (e->conf2 > e->conf1) {
                     int32_t td = e->d1; e->d1 = e->d2; e->d2 = td;
@@ -581,97 +586,95 @@ static int bingo_pht_lookup(const predictor_t *pred, uint64_t event_hash, uint64
     return 0;
 }
 
-/* --- Tier 3: Cache-line-aligned 4-way 2-branch IGM-4 --- */
+/* --- Tier 3: Full 64-bit 4-way 2-branch IGM-4 --- */
 
 static inline uint32_t igm4_tag24(uint64_t h) {
     uint32_t t = (uint32_t)((h >> 24) & 0xffffffu);
     return t == 0 ? 1u : t;
 }
 
-static inline uint32_t igm4_get_tag(const igm4_entry_t *e) { return e->tag_meta >> 8; }
-static inline uint8_t  igm4_get_ca(const igm4_entry_t *e)  { return (uint8_t)((e->tag_meta >> 5) & 7u); }
-static inline uint8_t  igm4_get_cb(const igm4_entry_t *e)  { return (uint8_t)((e->tag_meta >> 2) & 7u); }
+static inline uint32_t igm4_get_tag(uint32_t m) { return m >> 8; }
+static inline uint8_t  igm4_get_ca(uint32_t m)  { return (uint8_t)((m >> 5) & 7u); }
+static inline uint8_t  igm4_get_cb(uint32_t m)  { return (uint8_t)((m >> 2) & 7u); }
+static inline uint8_t  igm4_get_lru(uint32_t m) { return (uint8_t)(m & 3u); }
 
-static inline void igm4_set_meta(igm4_entry_t *e, uint32_t tag, uint8_t ca, uint8_t cb, uint8_t wra, uint8_t wrb) {
-    e->tag_meta = (tag << 8) | ((uint32_t)(ca & 7u) << 5) | ((uint32_t)(cb & 7u) << 2) |
-                  ((uint32_t)(wra & 1u) << 1) | (uint32_t)(wrb & 1u);
+static inline uint32_t igm4_pack_meta(uint32_t tag, uint8_t ca, uint8_t cb, uint8_t lru) {
+    return (tag << 8) | ((uint32_t)(ca & 7u) << 5) |
+           ((uint32_t)(cb & 7u) << 2) | (uint32_t)(lru & 3u);
 }
 
-static void igm4_update(igm4_set_t *table, uint32_t mask, uint64_t key_hash, uint64_t next, int is_write, int is_order2) {
-    if (!table || next >= IGM4_MAX_PAGE) return;
+static void igm4_update(igm4_pri_set_t *pri_table,
+                        igm4_sec_set_t *sec_table,
+                        uint32_t mask,
+                        uint64_t key_hash,
+                        uint64_t next) {
+    if (!pri_table || !sec_table) return;
     uint32_t set_idx = (uint32_t)(key_hash & mask);
     uint32_t tag = igm4_tag24(key_hash);
-    igm4_set_t *s = &table[set_idx];
+    igm4_pri_set_t *s = &pri_table[set_idx];
 
     int victim = 0;
     uint8_t min_score = 255u;
 
     for (int w = 0; w < 4; w++) {
-        igm4_entry_t *e = &s->way[w];
-        if ((e->flags & 1u) && igm4_get_tag(e) == tag) {
-            uint8_t ca = igm4_get_ca(e);
-            uint8_t cb = igm4_get_cb(e);
-            uint8_t wra = (uint8_t)((e->tag_meta >> 1) & 1u);
-            uint8_t wrb = (uint8_t)(e->tag_meta & 1u);
-            uint64_t na = unpack_u40(e->next_a);
-            uint64_t nb = unpack_u40(e->next_b);
+        uint32_t m = s->tag_meta[w];
+        uint8_t ca = igm4_get_ca(m);
+        if (ca != 0u && igm4_get_tag(m) == tag) {
+            uint8_t cb = igm4_get_cb(m);
+            uint64_t na = s->next_a[w];
 
             if (na == next) {
                 if (ca < 7u) ca++;
-                if (is_write) wra = 1u;
-            } else if (cb > 0 && nb == next) {
+                else if (cb > 0u) cb--;
+            } else if (cb > 0u && sec_table[set_idx].next_b[w] == next) {
+                uint64_t nb = sec_table[set_idx].next_b[w];
                 if (cb < 7u) cb++;
-                if (is_write) wrb = 1u;
+                else if (ca > 1u) ca--; /* Saturated secondary erodes stale primary (prevents ca==cb==7 lock-in) */
                 if (cb > ca) {
-                    pack_u40(e->next_a, nb);
-                    pack_u40(e->next_b, na);
+                    s->next_a[w] = nb;
+                    sec_table[set_idx].next_b[w] = na;
                     uint8_t tc = ca; ca = cb; cb = tc;
-                    uint8_t tw = wra; wra = wrb; wrb = tw;
                 }
-            } else if (cb == 0) {
-                pack_u40(e->next_b, next);
+            } else if (cb == 0u) {
+                sec_table[set_idx].next_b[w] = next;
                 cb = 1u;
-                wrb = (uint8_t)(is_write != 0);
             } else if (cb <= 1u) {
-                pack_u40(e->next_b, next);
+                sec_table[set_idx].next_b[w] = next;
                 cb = 1u;
-                wrb = (uint8_t)(is_write != 0);
                 if (ca > 1u) ca--;
             } else {
                 cb--;
                 if (ca > 1u) ca--;
             }
-            igm4_set_meta(e, tag, ca, cb, wra, wrb);
-            e->lru_reuse = (uint8_t)((3u << 6) | (e->lru_reuse & 0x3fu));
+            s->tag_meta[w] = igm4_pack_meta(tag, ca, cb, 3u);
             for (int ow = 0; ow < 4; ow++) {
-                if (ow != w && (s->way[ow].flags & 1u)) {
-                    uint8_t r = (uint8_t)(s->way[ow].lru_reuse >> 6);
-                    if (r > 0) s->way[ow].lru_reuse = (uint8_t)(((r - 1u) << 6) | (s->way[ow].lru_reuse & 0x3fu));
+                if (ow != w) {
+                    uint32_t om = s->tag_meta[ow];
+                    if (igm4_get_ca(om) != 0u && (om & 3u) > 0u) {
+                        s->tag_meta[ow] = om - 1u;
+                    }
                 }
             }
             return;
         }
-        if (!(e->flags & 1u)) {
+        if (ca == 0u) {
             victim = w;
-            min_score = 0;
             break;
         }
-        uint8_t score = (uint8_t)((igm4_get_ca(e) << 2) + (e->lru_reuse >> 6));
+        uint8_t score = (uint8_t)((ca << 2) + igm4_get_lru(m));
         if (score < min_score) {
             min_score = score;
             victim = w;
         }
     }
 
-    igm4_entry_t *v = &s->way[victim];
-    igm4_set_meta(v, tag, 1u, 0u, (uint8_t)(is_write != 0), 0u);
-    pack_u40(v->next_a, next);
-    pack_u40(v->next_b, 0ULL);
-    v->lru_reuse = (uint8_t)(3u << 6);
-    v->flags = (uint8_t)(1u | (is_order2 ? 2u : 0u));
+    /* cb == 0 means sec_table[set_idx].next_b[victim] is inactive; skip cold array write! */
+    s->tag_meta[victim] = igm4_pack_meta(tag, 1u, 0u, 3u);
+    s->next_a[victim] = next;
 }
 
-static int igm4_lookup(const igm4_set_t *table,
+static int igm4_lookup(const igm4_pri_set_t *pri_table,
+                       const igm4_sec_set_t *sec_table,
                        uint32_t mask,
                        uint64_t key_hash,
                        uint8_t min_conf,
@@ -679,23 +682,21 @@ static int igm4_lookup(const igm4_set_t *table,
                        uint64_t *out_b,
                        uint8_t *out_ca,
                        uint8_t *out_cb) {
-    if (!table) return 0;
+    if (!pri_table || !sec_table) return 0;
     uint32_t set_idx = (uint32_t)(key_hash & mask);
     uint32_t tag = igm4_tag24(key_hash);
-    const igm4_set_t *s = &table[set_idx];
+    const igm4_pri_set_t *s = &pri_table[set_idx];
 
     for (int w = 0; w < 4; w++) {
-        const igm4_entry_t *e = &s->way[w];
-        if ((e->flags & 1u) && igm4_get_tag(e) == tag) {
-            uint8_t ca = igm4_get_ca(e);
-            if (ca >= min_conf) {
-                *out_a = unpack_u40(e->next_a);
-                *out_ca = ca;
-                uint8_t cb = igm4_get_cb(e);
-                *out_cb = cb;
-                *out_b = (cb >= 1u) ? unpack_u40(e->next_b) : UINT64_MAX;
-                return 1;
-            }
+        uint32_t m = s->tag_meta[w];
+        uint8_t ca = igm4_get_ca(m);
+        if (ca != 0u && ca >= min_conf && igm4_get_tag(m) == tag) {
+            *out_a = s->next_a[w];
+            *out_ca = ca;
+            uint8_t cb = igm4_get_cb(m);
+            *out_cb = cb;
+            *out_b = (cb >= 1u) ? sec_table[set_idx].next_b[w] : UINT64_MAX;
+            return 1;
         }
     }
     return 0;
@@ -797,7 +798,6 @@ static void mockingjay_record_access(predictor_t *pred,
     uint32_t q_now = (uint32_t)(pred->access_ticks >> 4);
     uint64_t h = mix64(page_idx + 0x7f4a7c159e3779b9ULL);
     uint32_t set = (uint32_t)(h & (EVICT_SETS - 1u));
-    uint64_t pkey = page_idx << 4;
     evict_entry_t *base = &pred->evict_tab[set * EVICT_WAYS];
 
     /* Periodic global hit-count aging to prevent stale hotness lock-in. */
@@ -812,7 +812,7 @@ static void mockingjay_record_access(predictor_t *pred,
 
     int slot = -1;
     for (int w = 0; w < (int)EVICT_WAYS; w++) {
-        if ((base[w].page_tag & 8ULL) && ((base[w].page_tag & ~15ULL) == pkey)) {
+        if ((base[w].flags & EVICT_FLAG_VALID) && base[w].page_idx == page_idx) {
             slot = w;
             break;
         }
@@ -825,11 +825,11 @@ static void mockingjay_record_access(predictor_t *pred,
         e->est_reuse_q = (uint16_t)(((uint32_t)e->est_reuse_q * 3u + r_obs) >> 2);
         e->last_quantum = q_now;
         if (e->hit_count < 255u) e->hit_count++;
-        if (is_write) e->page_tag |= 4ULL;
-        if (is_prefetchable) e->page_tag |= 2ULL;
-        else e->page_tag &= ~2ULL;
-        e->lru_flag = 1u;
-        base[slot ^ 1].lru_flag = 0u;
+        if (is_write) e->flags |= EVICT_FLAG_DIRTY;
+        if (is_prefetchable) e->flags |= EVICT_FLAG_PREFETCHABLE;
+        else e->flags &= (uint8_t)~EVICT_FLAG_PREFETCHABLE;
+        e->flags |= EVICT_FLAG_LRU;
+        base[slot ^ 1].flags &= (uint8_t)~EVICT_FLAG_LRU;
 
         /* Update Mockingjay RDP + OPTgen occupancy vector (only on re-access hits!). */
         uint32_t rdp_idx = (uint32_t)(mix64(page_idx >> 6) & (RDP_SIZE - 1u));
@@ -865,16 +865,16 @@ static void mockingjay_record_access(predictor_t *pred,
     }
 
     /* Fast miss path: only touch rdp_table on sampled misses or evictions (keeps cold miss ~1 L2 line). */
-    int v = (base[0].page_tag & 8ULL) == 0 ? 0 :
-            (base[1].page_tag & 8ULL) == 0 ? 1 :
+    int v = (base[0].flags & EVICT_FLAG_VALID) == 0 ? 0 :
+            (base[1].flags & EVICT_FLAG_VALID) == 0 ? 1 :
             (base[0].hit_count < base[1].hit_count) ? 0 :
             (base[1].hit_count < base[0].hit_count) ? 1 :
-            (base[0].lru_flag == 0 ? 0 : 1);
+            ((base[0].flags & EVICT_FLAG_LRU) == 0 ? 0 : 1);
 
     uint16_t seed_reuse = 1024u;
     if ((pred->access_ticks & 7ULL) == 0ULL) {
-        if ((base[v].page_tag & 8ULL) && base[v].hit_count <= 1u) {
-            uint64_t old_pg = base[v].page_tag >> 4;
+        if ((base[v].flags & EVICT_FLAG_VALID) && base[v].hit_count <= 1u) {
+            uint64_t old_pg = base[v].page_idx;
             uint32_t old_rdp_idx = (uint32_t)(mix64(old_pg >> 6) & (RDP_SIZE - 1u));
             rdp_entry_t *old_rdp = &pred->rdp_table[old_rdp_idx];
             old_rdp->est_reuse_q = (uint16_t)(((uint32_t)old_rdp->est_reuse_q * 7u + 4096u) >> 3);
@@ -887,12 +887,14 @@ static void mockingjay_record_access(predictor_t *pred,
     }
 
     evict_entry_t *ne = &base[v];
-    ne->page_tag = pkey | 8ULL | (is_write ? 4ULL : 0ULL) | (is_prefetchable ? 2ULL : 0ULL);
+    ne->page_idx = page_idx;
     ne->last_quantum = q_now;
     ne->est_reuse_q = seed_reuse;
     ne->hit_count = 1u;
-    ne->lru_flag = 1u;
-    base[v ^ 1].lru_flag = 0u;
+    ne->flags = (uint8_t)(EVICT_FLAG_VALID | EVICT_FLAG_LRU |
+                          (is_write ? EVICT_FLAG_DIRTY : 0u) |
+                          (is_prefetchable ? EVICT_FLAG_PREFETCHABLE : 0u));
+    base[v ^ 1].flags &= (uint8_t)~EVICT_FLAG_LRU;
 }
 
 /* --- 2-Level TID + Spatial Sub-stream Management --- */
@@ -1166,11 +1168,11 @@ static size_t generate_candidates(predictor_t *pred,
     uint8_t igm_ca = 0, igm_cb = 0;
     int igm_ord = 0;
     if (had_prev_for_chain &&
-        igm4_lookup(pred->igm2_table, pred->igm2_mask,
+        igm4_lookup(pred->igm2_table, pred->igm2_sec, pred->igm2_mask,
                     hash_pair(prev_for_chain, page_idx), 1u,
                     &igm_a, &igm_b, &igm_ca, &igm_cb)) {
         igm_ord = 2;
-    } else if (igm4_lookup(pred->igm1_table, pred->igm1_mask,
+    } else if (igm4_lookup(pred->igm1_table, pred->igm1_sec, pred->igm1_mask,
                            mix64(page_idx + 0x9e3779b97f4a7c15ULL), 1u,
                            &igm_a, &igm_b, &igm_ca, &igm_cb)) {
         igm_ord = 1;
@@ -1226,10 +1228,10 @@ static size_t generate_candidates(predictor_t *pred,
                 cb = igm_cb;
                 src = igm_ord;
             } else if (has_pp &&
-                       igm4_lookup(pred->igm2_table, pred->igm2_mask,
+                       igm4_lookup(pred->igm2_table, pred->igm2_sec, pred->igm2_mask,
                                    hash_pair(p_prev, p_curr), 1u, &na, &nb, &ca, &cb)) {
                 src = 2;
-            } else if (igm4_lookup(pred->igm1_table, pred->igm1_mask,
+            } else if (igm4_lookup(pred->igm1_table, pred->igm1_sec, pred->igm1_mask,
                                    mix64(p_curr + 0x9e3779b97f4a7c15ULL), 1u, &na, &nb, &ca, &cb)) {
                 src = 1;
             }
@@ -1256,10 +1258,10 @@ static size_t generate_candidates(predictor_t *pred,
                 uint64_t na = 0, nb = UINT64_MAX;
                 uint8_t ca = 0, cb = 0;
                 int src = 0;
-                if (igm4_lookup(pred->igm2_table, pred->igm2_mask,
+                if (igm4_lookup(pred->igm2_table, pred->igm2_sec, pred->igm2_mask,
                                 hash_pair(b_prev, b_curr), 1u, &na, &nb, &ca, &cb)) {
                     src = 2;
-                } else if (igm4_lookup(pred->igm1_table, pred->igm1_mask,
+                } else if (igm4_lookup(pred->igm1_table, pred->igm1_sec, pred->igm1_mask,
                                        mix64(b_curr + 0x9e3779b97f4a7c15ULL), 1u, &na, &nb, &ca, &cb)) {
                     src = 1;
                 }
@@ -1467,7 +1469,7 @@ static size_t emit_for_stream(predictor_t *pred,
             for (size_t step = 0; step < 4u && sc < 4u; step++) {
                 uint64_t na = 0, nb = UINT64_MAX;
                 uint8_t ca = 0, cb = 0;
-                if (!igm4_lookup(pred->igm1_table, pred->igm1_mask,
+                if (!igm4_lookup(pred->igm1_table, pred->igm1_sec, pred->igm1_mask,
                                  mix64(p_cur + 0x9e3779b97f4a7c15ULL), 1u, &na, &nb, &ca, &cb) ||
                     na >= pred->num_pages || na == page_idx) {
                     break;
@@ -1559,25 +1561,28 @@ predictor_t *predictor_create(pred_policy_t policy,
     mem += (size_t)(TID_SETS * TID_WAYS) * sizeof(tid_ctx_t);
 
     if (is_hybrid_policy(policy)) {
-        /* Order-1 gets 2x sets (up to 131,072 sets = 8 MiB); Order-2 gets 0.5x sets (up to 32,768 = 2 MiB). */
+        /* Order-1 gets 2x sets (up to 131,072 sets = 10 MiB @ 80B/set); Order-2 capped at 8,192 sets (0.625 MiB). */
         uint32_t igm1_sets = 1u << (table_bits + 1u);
         uint32_t igm2_sets = 1u << (table_bits - 1u);
+        if (igm2_sets > IGM2_MAX_SETS) igm2_sets = IGM2_MAX_SETS;
         pred->igm1_mask = igm1_sets - 1u;
         pred->igm2_mask = igm2_sets - 1u;
 
         pred->dcpt_table = calloc(DCPT_SETS * DCPT_WAYS, sizeof(dcpt_entry_t));
         pred->bingo_agt = calloc(BINGO_AGT_SIZE, sizeof(bingo_agt_t));
         pred->bingo_pht = calloc(BINGO_PHT_SETS * BINGO_PHT_WAYS, sizeof(bingo_pht_entry_t));
-        pred->igm1_table = calloc(igm1_sets, sizeof(igm4_set_t));
-        pred->igm2_table = calloc(igm2_sets, sizeof(igm4_set_t));
+        pred->igm1_table = alloc_aligned64_zero((size_t)igm1_sets * sizeof(igm4_pri_set_t));
+        pred->igm1_sec = alloc_aligned64_zero((size_t)igm1_sets * sizeof(igm4_sec_set_t));
+        pred->igm2_table = alloc_aligned64_zero((size_t)igm2_sets * sizeof(igm4_pri_set_t));
+        pred->igm2_sec = alloc_aligned64_zero((size_t)igm2_sets * sizeof(igm4_sec_set_t));
         pred->bandit_q = calloc(BANDIT_TILINGS * BANDIT_TILES * BANDIT_ARMS, sizeof(int16_t));
         pred->evict_tab = calloc(EVICT_SETS * EVICT_WAYS, sizeof(evict_entry_t));
         pred->rdp_table = calloc(RDP_SIZE, sizeof(rdp_entry_t));
         pred->optgen_occ = calloc(OPTGEN_SIZE, sizeof(uint32_t));
 
         if (!pred->dcpt_table || !pred->bingo_agt || !pred->bingo_pht ||
-            !pred->igm1_table || !pred->igm2_table || !pred->bandit_q ||
-            !pred->evict_tab || !pred->rdp_table || !pred->optgen_occ) {
+            !pred->igm1_table || !pred->igm1_sec || !pred->igm2_table || !pred->igm2_sec ||
+            !pred->bandit_q || !pred->evict_tab || !pred->rdp_table || !pred->optgen_occ) {
             predictor_destroy(pred);
             return NULL;
         }
@@ -1585,8 +1590,8 @@ predictor_t *predictor_create(pred_policy_t policy,
         mem += (size_t)(DCPT_SETS * DCPT_WAYS) * sizeof(dcpt_entry_t);
         mem += (size_t)BINGO_AGT_SIZE * sizeof(bingo_agt_t);
         mem += (size_t)(BINGO_PHT_SETS * BINGO_PHT_WAYS) * sizeof(bingo_pht_entry_t);
-        mem += (size_t)igm1_sets * sizeof(igm4_set_t);
-        mem += (size_t)igm2_sets * sizeof(igm4_set_t);
+        mem += (size_t)igm1_sets * (sizeof(igm4_pri_set_t) + sizeof(igm4_sec_set_t));
+        mem += (size_t)igm2_sets * (sizeof(igm4_pri_set_t) + sizeof(igm4_sec_set_t));
         mem += (size_t)(BANDIT_TILINGS * BANDIT_TILES * BANDIT_ARMS) * sizeof(int16_t);
         mem += (size_t)(EVICT_SETS * EVICT_WAYS) * sizeof(evict_entry_t);
         mem += (size_t)RDP_SIZE * sizeof(rdp_entry_t);
@@ -1606,7 +1611,9 @@ void predictor_destroy(predictor_t *pred) {
     free(pred->bingo_agt);
     free(pred->bingo_pht);
     free(pred->igm1_table);
+    free(pred->igm1_sec);
     free(pred->igm2_table);
+    free(pred->igm2_sec);
     free(pred->bandit_q);
     free(pred->evict_tab);
     free(pred->rdp_table);
@@ -1807,20 +1814,20 @@ size_t predictor_observe_tid(predictor_t *pred,
                     }
                     ring_push_delta(ctx->g_deltas, &ctx->g_d_head, &ctx->g_d_cnt, gd);
                 }
-                igm4_update(pred->igm1_table, pred->igm1_mask,
+                igm4_update(pred->igm1_table, pred->igm1_sec, pred->igm1_mask,
                             mix64(ctx->global_prev1 + 0x9e3779b97f4a7c15ULL),
-                            page_idx, is_write, 0);
+                            page_idx);
                 if (ctx->has_global_prev2) {
-                    igm4_update(pred->igm2_table, pred->igm2_mask,
+                    igm4_update(pred->igm2_table, pred->igm2_sec, pred->igm2_mask,
                                 hash_pair(ctx->global_prev2, ctx->global_prev1),
-                                page_idx, is_write, 1);
+                                page_idx);
                 }
             } else {
                 /* Always keep updating igm1_table while throttled_rand (0 I/O emitted!) so
                  * Pass-1 learning on clustered/multi-phase graphs is never halted mid-pass. */
-                igm4_update(pred->igm1_table, pred->igm1_mask,
+                igm4_update(pred->igm1_table, pred->igm1_sec, pred->igm1_mask,
                             mix64(ctx->global_prev1 + 0x9e3779b97f4a7c15ULL),
-                            page_idx, is_write, 0);
+                            page_idx);
             }
         }
         prev_for_chain = ctx->global_prev1;
@@ -1840,6 +1847,77 @@ size_t predictor_observe_tid(predictor_t *pred,
 
     return emit_for_stream(pred, ctx, s, page_idx, prev_for_chain, had_prev_for_chain,
                            entered_new_region, out_pages, max_out);
+}
+
+/* Replay learned DCPT delta transitions from start_pg to sentinel_page without mutating
+ * DCPT confidence counters, so period-5+ stencils stay strictly in phase across sentinel waves. */
+static size_t dcpt_replay_to_sentinel(const predictor_t *pred,
+                                      const int64_t deltas[8],
+                                      uint8_t head,
+                                      uint8_t cnt,
+                                      uint64_t start_pg,
+                                      uint64_t sentinel_page,
+                                      uint64_t predicted_prev,
+                                      int64_t step_delta,
+                                      int have_step_delta,
+                                      int64_t out_replay[MAX_OUT_INTERNAL]) {
+    if (!pred->dcpt_table || cnt < 2u || start_pg == sentinel_page) return 0;
+
+    int64_t hist[3] = {
+        cnt >= 3u ? ring_get_delta(deltas, head, 2) : 0,
+        ring_get_delta(deltas, head, 1),
+        ring_get_delta(deltas, head, 0)
+    };
+    int have3 = (cnt >= 3u);
+    uint64_t cur = start_pg;
+    size_t n = 0;
+
+    for (size_t step = 0; step < MAX_OUT_INTERNAL; step++) {
+        int32_t d1 = 0, d2 = 0;
+        uint8_t c1 = 0, c2 = 0;
+        int found = 0;
+        if (have3) {
+            found = dcpt_lookup_key(pred, dcpt_key3(hist[0], hist[1], hist[2]), 2u, &d1, &d2, &c1, &c2);
+        }
+        if (!found) {
+            found = dcpt_lookup_key(pred, dcpt_key2(hist[1], hist[2]), 2u, &d1, &d2, &c1, &c2);
+        }
+        if (!found || d1 == 0) break;
+
+        if (step == 0 && d2 != 0 && c2 >= 2u) {
+            uint64_t alt = 0;
+            if (safe_step_page(cur, (int64_t)d2, pred->num_pages, &alt) && alt == sentinel_page) {
+                out_replay[0] = (int64_t)d2;
+                return 1u;
+            }
+        }
+
+        uint64_t cand = 0;
+        if (!safe_step_page(cur, (int64_t)d1, pred->num_pages, &cand)) break;
+        out_replay[n++] = (int64_t)d1;
+
+        if (cand == sentinel_page) {
+            return n;
+        }
+        if (cand == predicted_prev && n < MAX_OUT_INTERNAL && have_step_delta && step_delta != 0) {
+            int64_t nh0 = hist[1], nh1 = hist[2], nh2 = (int64_t)d1;
+            int32_t nd1 = 0, nd2 = 0;
+            uint8_t nc1 = 0, nc2 = 0;
+            int nf = dcpt_lookup_key(pred, dcpt_key3(nh0, nh1, nh2), 2u, &nd1, &nd2, &nc1, &nc2);
+            if (!nf) nf = dcpt_lookup_key(pred, dcpt_key2(nh1, nh2), 2u, &nd1, &nd2, &nc1, &nc2);
+            if (!nf || (int64_t)nd1 != step_delta) {
+                out_replay[n++] = step_delta;
+                return n;
+            }
+        }
+
+        hist[0] = hist[1];
+        hist[1] = hist[2];
+        hist[2] = (int64_t)d1;
+        have3 = 1;
+        cur = cand;
+    }
+    return 0;
 }
 
 size_t predictor_advance_sentinel_tid(predictor_t *pred,
@@ -1865,15 +1943,21 @@ size_t predictor_advance_sentinel_tid(predictor_t *pred,
     if (!matched_existing) sk = ctx->active_sub;
     substream_t *s = &ctx->subs[sk];
 
+    uint64_t prev_s_pg = s->last_pg;
+    int prev_s_valid = (int)s->valid;
+    uint64_t prev_g_pg = ctx->global_prev1;
+    int prev_g_valid = (int)ctx->has_global_prev1;
+
     int had_prev = (predicted_prev < pred->num_pages && predicted_prev != sentinel_page);
     if (had_prev) {
         ctx->global_prev2 = predicted_prev;
         ctx->has_global_prev2 = 1u;
-        /* Keep periodic k-stride (k=2..4) in exact phase across sentinel jumps. */
         int64_t step_delta = 0;
+        int have_step_delta = safe_diff_i64(sentinel_page, predicted_prev, &step_delta);
+
         if (s->period_conf >= 2u && s->period_k >= 2u && s->period_k <= 4u &&
-            s->d_cnt >= s->period_k &&
-            safe_diff_i64(sentinel_page, predicted_prev, &step_delta)) {
+            s->d_cnt >= s->period_k && have_step_delta) {
+            /* Keep periodic k-stride (k=2..4) in exact phase across sentinel jumps. */
             uint8_t k = s->period_k;
             int64_t pat[4];
             for (uint8_t j = 0; j < k; j++) {
@@ -1893,6 +1977,29 @@ size_t predictor_advance_sentinel_tid(predictor_t *pred,
                     ring_push_delta(s->deltas, &s->d_head, &s->d_cnt, val);
                 }
             }
+        } else if (s->stride_conf < 3u) {
+            /* Advance DCPT delta rings (period 5+ stencils) along the replayed DCPT chain. */
+            int64_t replay[MAX_OUT_INTERNAL];
+            size_t n_rep = 0;
+            if (prev_g_valid && ctx->g_d_cnt >= 2u) {
+                n_rep = dcpt_replay_to_sentinel(pred, ctx->g_deltas, ctx->g_d_head, ctx->g_d_cnt,
+                                                prev_g_pg, sentinel_page, predicted_prev,
+                                                step_delta, have_step_delta, replay);
+            }
+            if (n_rep == 0 && prev_s_valid && s->d_cnt >= 2u) {
+                n_rep = dcpt_replay_to_sentinel(pred, s->deltas, s->d_head, s->d_cnt,
+                                                prev_s_pg, sentinel_page, predicted_prev,
+                                                step_delta, have_step_delta, replay);
+            }
+            if (n_rep > 0) {
+                for (size_t i = 0; i < n_rep; i++) {
+                    ring_push_delta(s->deltas, &s->d_head, &s->d_cnt, replay[i]);
+                    ring_push_delta(ctx->g_deltas, &ctx->g_d_head, &ctx->g_d_cnt, replay[i]);
+                }
+            } else if (s->stride_conf == 0u && s->period_conf == 0u && have_step_delta && step_delta != 0) {
+                ring_push_delta(s->deltas, &s->d_head, &s->d_cnt, step_delta);
+                ring_push_delta(ctx->g_deltas, &ctx->g_d_head, &ctx->g_d_cnt, step_delta);
+            }
         }
     } else {
         ctx->has_global_prev2 = 0u;
@@ -1902,12 +2009,28 @@ size_t predictor_advance_sentinel_tid(predictor_t *pred,
     ctx->has_global_prev1 = 1u;
     ctx->active_sub = sk;
     ctx->consec_unpred = 0u;
-    s->valid = 1u;
+
+    uint64_t new_rid = sentinel_page >> 6;
+    int entered_new_region = 0;
+    if (!prev_s_valid) {
+        s->valid = 1u;
+        s->last_rdelta = 0;
+        entered_new_region = 1;
+    } else if (new_rid != s->last_region) {
+        entered_new_region = 1;
+        uint64_t prev_rid = (had_prev && (predicted_prev >> 6) != new_rid)
+                                ? (predicted_prev >> 6)
+                                : s->last_region;
+        int64_t rdiff = 0;
+        if (safe_diff_i64(new_rid, prev_rid, &rdiff)) {
+            if (rdiff > 32767) rdiff = 32767;
+            if (rdiff < -32768) rdiff = -32768;
+            s->last_rdelta = (int32_t)rdiff;
+        }
+    }
+    s->last_region = new_rid;
     s->last_pg = sentinel_page;
     s->last_tick = pred->tick;
-    uint64_t new_rid = sentinel_page >> 6;
-    int entered_new_region = (new_rid != s->last_region);
-    s->last_region = new_rid;
     if (had_prev && s->has_active_wave) {
         record_wave_outcome(pred, s, 1);
     }
@@ -1929,7 +2052,6 @@ void predictor_feedback_tid(predictor_t *pred, uint32_t tid, int was_useful) {
     pred->tick++;
     tid_ctx_t *ctx = get_or_alloc_tid(pred, tid);
     substream_t *s = &ctx->subs[ctx->active_sub];
-    s->valid = 1u;
 
     if (was_useful) {
         s->win_useful++;
@@ -1997,7 +2119,6 @@ int32_t predictor_evict_priority(const predictor_t *pred, uint64_t page_idx) {
     uint32_t q_now = (uint32_t)(pred->access_ticks >> 4);
     uint64_t h = mix64(page_idx + 0x7f4a7c159e3779b9ULL);
     uint32_t set = (uint32_t)(h & (EVICT_SETS - 1u));
-    uint64_t pkey = page_idx << 4;
     const evict_entry_t *base = &pred->evict_tab[set * EVICT_WAYS];
 
     uint32_t rdp_idx = (uint32_t)(mix64(page_idx >> 6) & (RDP_SIZE - 1u));
@@ -2005,8 +2126,8 @@ int32_t predictor_evict_priority(const predictor_t *pred, uint64_t page_idx) {
 
     for (int w = 0; w < (int)EVICT_WAYS; w++) {
         const evict_entry_t *e = &base[w];
-        if ((e->page_tag & 8ULL) && ((e->page_tag & ~15ULL) == pkey)) {
-            int is_prefetchable = (e->page_tag & 2ULL) != 0;
+        if ((e->flags & EVICT_FLAG_VALID) && e->page_idx == page_idx) {
+            int is_prefetchable = (e->flags & EVICT_FLAG_PREFETCHABLE) != 0;
             uint32_t age_q = q_now - e->last_quantum;
             if (age_q > 4096u) age_q = 4096u;
             int32_t reuse_q = (int32_t)e->est_reuse_q;

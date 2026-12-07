@@ -1,8 +1,10 @@
 # Predictor unit & sanitizer test targets
+.DELETE_ON_ERROR:
+
 CC ?= gcc
 MARCH ?= native
 PRED_CFLAGS := -O3 -march=$(MARCH) -Wall -Wextra -Werror -std=gnu11 -pthread
-PRED_SAN_CFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -std=gnu11 -pthread
+PRED_SAN_CFLAGS := -O1 -g -U_FORTIFY_SOURCE -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall -Wextra -Werror -std=gnu11 -pthread
 
 .PHONY: test-predictor test-predictor-san clean-predictor
 

@@ -3,10 +3,12 @@
 # VAES-128 diff + K=4 disjoint shards + 2-file striping + L1.5 LZ4 zpool.
 # Designed to run standalone (`make -f Makefile.fi ...`) or via `-include Makefile.fi` in Makefile.
 
+.DELETE_ON_ERROR:
+
 FI_CC ?= gcc
 MARCH ?= native
 FI_BENCH_DIR ?=
-FI_CACHE_ROOT := $(if $(XDG_CACHE_HOME),$(XDG_CACHE_HOME),$(HOME)/.cache)
+FI_CACHE_ROOT := $(if $(NVFOLIO_CACHE_DIR),$(NVFOLIO_CACHE_DIR),$(if $(XDG_CACHE_HOME),$(XDG_CACHE_HOME),$(HOME)/.cache))
 FI_WARN := -Wall -Wextra -Werror -std=gnu11 -pthread
 FI_CORE_SRCS := io_engine.c predictor.c vaes_diff.c l15_zpool.c tier_arena.c
 FI_HDRS := io_engine.h predictor.h vaes_diff.h l15_zpool.h tier_arena.h $(wildcard test_util.h)
@@ -46,12 +48,12 @@ test_memtier_fi: test_memtier_fi.c $(FI_CORE_SRCS) $(FI_HDRS)
 
 test_memtier_asan: test_memtier.c $(FI_CORE_SRCS) $(FI_HDRS)
 	$(FI_CC) -O1 -g -march=$(MARCH) -U_FORTIFY_SOURCE $(FI_WARN) -DMEMTIER_DEBUG_INVARIANTS \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		test_memtier.c $(FI_CORE_SRCS) -o $@ $(FI_LZ4_LDFLAGS) -lm
 
 test_wave2_asan: test_wave2_arena.c $(FI_CORE_SRCS) $(FI_HDRS)
 	$(FI_CC) -O1 -g -march=$(MARCH) -U_FORTIFY_SOURCE $(FI_WARN) -DMEMTIER_DEBUG_INVARIANTS \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		test_wave2_arena.c $(FI_CORE_SRCS) -o $@ $(FI_LZ4_LDFLAGS) -lm
 
 test_memtier_tsan: test_memtier.c $(FI_CORE_SRCS) $(FI_HDRS)
@@ -72,7 +74,7 @@ test-fi: test_memtier_fi
 		./test_memtier_fi "$(FI_BENCH_DIR)"; \
 	else \
 		mkdir -p "$(FI_CACHE_ROOT)"; \
-		d=$$(mktemp -d "$(FI_CACHE_ROOT)/nvfolio-fi-XXXXXX"); \
+		d=$$(mktemp -d "$(FI_CACHE_ROOT)/nvfolio-fi-XXXXXX") || exit 1; \
 		./test_memtier_fi "$$d"; rc=$$?; \
 		if ! rmdir "$$d" 2>/dev/null; then \
 			echo "ERROR: leftover backing files in $$d!" >&2; ls -la "$$d" >&2; rc=1; \
@@ -88,7 +90,7 @@ test-asan: test_memtier_asan test_wave2_asan
 			./test_wave2_asan "$(FI_BENCH_DIR)"; \
 	else \
 		mkdir -p "$(FI_CACHE_ROOT)"; \
-		d=$$(mktemp -d "$(FI_CACHE_ROOT)/nvfolio-fi-XXXXXX"); \
+		d=$$(mktemp -d "$(FI_CACHE_ROOT)/nvfolio-fi-XXXXXX") || exit 1; \
 		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 			./test_memtier_asan "$$d" && \
 		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
@@ -106,7 +108,7 @@ test-tsan: test_memtier_tsan test_wave2_tsan
 		TSAN_OPTIONS=halt_on_error=1 ./test_wave2_tsan "$(FI_BENCH_DIR)"; \
 	else \
 		mkdir -p "$(FI_CACHE_ROOT)"; \
-		d=$$(mktemp -d "$(FI_CACHE_ROOT)/nvfolio-fi-XXXXXX"); \
+		d=$$(mktemp -d "$(FI_CACHE_ROOT)/nvfolio-fi-XXXXXX") || exit 1; \
 		TSAN_OPTIONS=halt_on_error=1 ./test_memtier_tsan "$$d" && \
 		TSAN_OPTIONS=halt_on_error=1 ./test_wave2_tsan "$$d"; \
 		rc=$$?; \
