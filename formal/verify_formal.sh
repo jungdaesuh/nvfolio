@@ -205,13 +205,13 @@ check_negative "neg_m1_arena_copy_async_wb" \
     "ArenaCopyAsyncWB.tla" "ArenaCopyAsyncWB_current.cfg" "$WORKERS" \
     "Error: Invariant NoSilentDataCorruption is violated."
 check_negative "neg_c1_ghost_writable_loss" \
-    "GhostWritableLoss.tla" "GhostWritableLoss_buggy.cfg" 4 \
+    "GhostWritableLoss.tla" "GhostWritableLoss_buggy.cfg" 1 \
     "Error: Invariant GhostMustBeWriteProtected is violated."
 check_negative "neg_m15_nvfoliod_lifecycle" \
-    "NvfoliodLifecycle.tla" "NvfoliodLifecycle.cfg" 4 \
+    "NvfoliodLifecycle.tla" "NvfoliodLifecycle.cfg" 1 \
     "Error: Invariant NeverDemoteDisallowedVMA is violated."
 check_negative "neg_c2_swap_migration_crash" \
-    "SwapMigrationCrashRecovery.tla" "SwapMigrationCrashRecovery.cfg" 4 \
+    "SwapMigrationCrashRecovery.tla" "SwapMigrationCrashRecovery.cfg" 1 \
     "Error: Invariant NoMissingOptBackupLockout is violated."
 
 echo "=== Formal Gate Summary: evaluated=$((PASSED + FAILED))/$EXPECTED_TOTAL passed=$PASSED failed=$FAILED ==="

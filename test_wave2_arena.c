@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(cond, fmt, ...) do { \
@@ -742,7 +743,7 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     snprintf(path, sizeof(path), "%s/test_w2_f1_hole_evict.bin", dir);
     unlink(path);
     const size_t ps = 65536;
-    const uint64_t np = 128; /* 4 x 2 MiB stripes (32 pages/stripe): Shard 0={0..31,64..95}, Shard 1={32..63,96..127} */
+    const uint64_t np = 128; /* Contiguous shards: Shard 0=[0..63], Shard 1=[64..127] */
     const uint64_t bud = 32; /* Symmetric 16 pages/shard -> proactive target=12/shard (24 resident before punch!) */
     const uint64_t seed = 0xF100CAFEULL;
 
@@ -766,9 +767,9 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     size_t wpp = ps / sizeof(uint64_t);
     size_t wp4k = 4096u / sizeof(uint64_t);
 
-    /* Fill BOTH shards' L1 budgets (Shard 0: 0..11, Shard 1: 32..43) with distinct per-4K dirty patterns. */
+    /* Fill BOTH shards' L1 budgets (Shard 0: 0..11, Shard 1: 64..75) with distinct per-4K dirty patterns. */
     for (uint64_t s = 0; s < 2; s++) {
-        uint64_t base_p = s * 32u;
+        uint64_t base_p = s * 64u;
         for (uint64_t p = base_p; p < base_p + 12u; p++) {
             uint64_t *pg = base + p * wpp;
             for (size_t sp = 0; sp < 16; sp++) {
@@ -784,9 +785,9 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
           "F1 setup must keep all 24 pages resident before punch (peak=%" PRIu64 " ec=%" PRIu64 " ed=%" PRIu64 ")",
           st.peak_resident_pages, st.evictions_clean, st.evictions_dirty);
 
-    /* Punch WHOLE folios on 0..3 & 32..35, and TWO partial 4K holes (sp=2, sp=12) on 4..7 & 36..39! */
+    /* Punch WHOLE folios on 0..3 & 64..67, and TWO partial 4K holes (sp=2, sp=12) on 4..7 & 68..71! */
     for (uint64_t s = 0; s < 2; s++) {
-        uint64_t base_p = s * 32u;
+        uint64_t base_p = s * 64u;
         for (uint64_t p = base_p; p < base_p + 4u; p++) {
             CHECK(madvise((uint8_t *)base + p * ps, ps, MADV_DONTNEED) == 0, "whole hole p=%" PRIu64, p);
         }
@@ -798,7 +799,7 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     }
     /* Fault & dirty all remaining pages in BOTH shards to force batch+single eviction of all punched folios! */
     for (uint64_t p = 0; p < np; p++) {
-        if (p < 12u || (p >= 32u && p < 44u)) continue;
+        if (p < 12u || (p >= 64u && p < 76u)) continue;
         uint64_t *pg = base + p * wpp;
         for (size_t sp = 0; sp < 16; sp++) {
             uint64_t v = ((p + 1ULL) * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)sp * 0x10001ULL) ^ 0xF1F1ULL;
@@ -820,8 +821,8 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     base = (uint64_t *)tier_arena_base(a);
     for (uint64_t p = 0; p < np; p++) {
         uint64_t *pg = base + p * wpp;
-        int is_whole = (p < 4u) || (p >= 32u && p < 36u);
-        int is_partial = (p >= 4u && p < 8u) || (p >= 36u && p < 40u);
+        int is_whole = (p < 4u) || (p >= 64u && p < 68u);
+        int is_partial = (p >= 4u && p < 8u) || (p >= 68u && p < 72u);
         if (is_whole) {
             uint64_t tag = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
             CHECK(pg[0] == tag && pg[wpp - 1] == ~tag,
@@ -1165,11 +1166,124 @@ static void test_w2_move_madv_pageout_and_hole_eviction(const char *dir) {
            mixed_folios, partial_swapped, whole_swapped, p6_swapped, mc0);
 }
 
+static int count_overlapping_vmas(const void *base, size_t total_bytes) {
+    FILE *fp = fopen("/proc/self/maps", "r");
+    CHECK(fp != NULL, "fopen(/proc/self/maps) failed (errno=%d)", errno);
+    uint64_t target_lo = (uint64_t)(uintptr_t)base;
+    uint64_t target_hi = target_lo + (uint64_t)total_bytes;
+    char line[512];
+    int count = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        uint64_t lo = 0, hi = 0;
+        if (sscanf(line, "%" SCNx64 "-%" SCNx64, &lo, &hi) == 2) {
+            if (lo < target_hi && hi > target_lo) count++;
+        }
+    }
+    fclose(fp);
+    return count;
+}
+
+static double elapsed_ms(const struct timespec *t0, const struct timespec *t1) {
+    return ((double)(t1->tv_sec - t0->tv_sec) * 1e3) + ((double)(t1->tv_nsec - t0->tv_nsec) * 1e-6);
+}
+
+/* Phase 3 Slice 1: Verify AUTO -> K=1 registers 1 VMA with unified dynamic DRAM budget,
+ * and explicit K=4 on 64 MiB registers <= 4 contiguous VMAs (NOT 32+ interleaved stripes!). */
+static void test_w2_contiguous_vma_setup_and_auto_k1(const char *dir) {
+    char path1[512], path4[512], pathu[512];
+    snprintf(path1, sizeof(path1), "%s/test_w2_vma_auto_k1.bin", dir);
+    snprintf(path4, sizeof(path4), "%s/test_w2_vma_k4_64m.bin", dir);
+    snprintf(pathu, sizeof(pathu), "%s/test_w2_vma_k4_103.bin", dir);
+    const size_t ps = 65536;
+    const uint64_t np64m = 1024; /* 64 MiB (would have been 32 interleaved 2 MiB stripes!) */
+    const uint64_t bud = 128;
+    size_t wpp = ps / sizeof(uint64_t);
+
+    /* 1. AUTO (num_shards == 0) -> K=1, 1 VMA, unified dynamic DRAM budget. */
+    tier_arena_config_t cfg1 = {
+        .backing_path = path1, .num_pages = np64m, .page_size = ps, .dram_budget_pages = bud,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+        .unlink_on_close = 1, .engine_mode = TIER_ENGINE_MOVE, .num_shards = 0,
+    };
+    struct timespec t0, t1;
+    tier_arena_t *a1 = NULL;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(tier_arena_create(&cfg1, &a1) == 0 && a1 != NULL, "VMA AUTO K=1 create failed");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms_k1 = elapsed_ms(&t0, &t1);
+    int vmas_k1 = count_overlapping_vmas(tier_arena_base(a1), tier_arena_total_bytes(a1));
+    tier_arena_stats_t st1;
+    tier_arena_get_stats(a1, &st1);
+    CHECK(st1.active_shards == 1u, "AUTO num_shards==0 expected active_shards=1, got %u", st1.active_shards);
+    CHECK(vmas_k1 == 1, "AUTO K=1 expected exactly 1 VMA, got %d", vmas_k1);
+
+    /* Touch 112 contiguous pages at the start (proves full unified dynamic DRAM budget, not 1/4 slice!). */
+    uint64_t *b1 = (uint64_t *)tier_arena_base(a1);
+    for (uint64_t p = 0; p < 112; p++) b1[p * wpp] = 0xAA000000ULL ^ p;
+    tier_arena_get_stats(a1, &st1);
+    CHECK(st1.evictions_clean == 0 && st1.evictions_dirty == 0 && st1.peak_resident_pages == 112u,
+          "AUTO K=1 unified DRAM budget failed: peak=%" PRIu64 " ec=%" PRIu64 " ed=%" PRIu64,
+          st1.peak_resident_pages, st1.evictions_clean, st1.evictions_dirty);
+    CHECK(tier_arena_destroy_checked(a1) == 0, "VMA AUTO K=1 destroy failed");
+
+    /* 2. Explicit K=4 on 64 MiB -> <= 4 contiguous VMAs (NOT 32 interleaved stripes!). */
+    tier_arena_config_t cfg4 = cfg1;
+    cfg4.backing_path = path4;
+    cfg4.num_shards = 4;
+    tier_arena_t *a4 = NULL;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(tier_arena_create(&cfg4, &a4) == 0 && a4 != NULL, "VMA K=4 64MiB create failed");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms_k4 = elapsed_ms(&t0, &t1);
+    int vmas_k4 = count_overlapping_vmas(tier_arena_base(a4), tier_arena_total_bytes(a4));
+    tier_arena_stats_t st4;
+    tier_arena_get_stats(a4, &st4);
+    CHECK(st4.active_shards == 4u, "explicit K=4 expected active_shards=4, got %u", st4.active_shards);
+    CHECK(vmas_k4 >= 1 && vmas_k4 <= 4,
+          "K=4 64 MiB expected <= 4 contiguous VMAs (not 32+ stripes!), got %d", vmas_k4);
+
+    /* Verify reads & writes across all 4 contiguous shard boundaries [0..255],[256..511],[512..767],[768..1023]. */
+    uint64_t *b4 = (uint64_t *)tier_arena_base(a4);
+    const uint64_t bndry[8] = {0, 255, 256, 511, 512, 767, 768, 1023};
+    for (int i = 0; i < 8; i++) b4[bndry[i] * wpp] = 0xBB000000ULL ^ bndry[i];
+    CHECK(tier_arena_evict_all(a4) == 0, "VMA K=4 evict_all failed");
+    for (int i = 0; i < 8; i++) {
+        CHECK(b4[bndry[i] * wpp] == (0xBB000000ULL ^ bndry[i]),
+              "VMA K=4 boundary verify failed p=%" PRIu64, bndry[i]);
+    }
+    tier_arena_get_stats(a4, &st4);
+    CHECK(st4.io_errors == 0, "VMA K=4 io_errors=%" PRIu64, st4.io_errors);
+    CHECK(tier_arena_destroy_checked(a4) == 0, "VMA K=4 destroy failed");
+
+    /* 3. Uneven remainder partition (103 pages / K=4 -> 26+26+26+25) at 100% DRAM. */
+    tier_arena_config_t cfgu = cfg4;
+    cfgu.backing_path = pathu;
+    cfgu.num_pages = 103;
+    cfgu.dram_budget_pages = 103;
+    tier_arena_t *au = NULL;
+    CHECK(tier_arena_create(&cfgu, &au) == 0 && au != NULL, "VMA K=4 uneven 103 create failed");
+    int vmas_u = count_overlapping_vmas(tier_arena_base(au), tier_arena_total_bytes(au));
+    uint64_t *bu = (uint64_t *)tier_arena_base(au);
+    for (uint64_t p = 0; p < 103; p++) bu[p * wpp] = 0xCC000000ULL ^ p;
+    tier_arena_stats_t stu;
+    tier_arena_get_stats(au, &stu);
+    CHECK(stu.active_shards == 4u && vmas_u >= 1 && vmas_u <= 4 &&
+          stu.peak_resident_pages == 103u && stu.evictions_clean == 0 && stu.evictions_dirty == 0 &&
+          stu.io_errors == 0,
+          "uneven 103/K=4 failed: sh=%u vmas=%d peak=%" PRIu64 " ec=%" PRIu64 " ed=%" PRIu64,
+          stu.active_shards, vmas_u, stu.peak_resident_pages, stu.evictions_clean, stu.evictions_dirty);
+    CHECK(tier_arena_destroy_checked(au) == 0, "VMA K=4 uneven destroy failed");
+
+    printf("  [PASS] test_w2_contiguous_vma_setup_and_auto_k1: AUTO->K=1 (vmas=%d, %.2f ms), K=4/64MiB (vmas=%d<=4, %.2f ms), uneven103/K=4 (vmas=%d<=4)\n",
+           vmas_k1, ms_k1, vmas_k4, ms_k4, vmas_u);
+}
+
 int main(int argc, char **argv) {
     char default_dir[384];
     const char *dir = (argc > 1) ? argv[1] : nvfolio_default_cache_dir(default_dir, sizeof(default_dir));
     mkdir(dir, 0755);
     printf("Running Wave 2 Phase B arena verification suite (dir: %s)...\n", dir);
+    test_w2_contiguous_vma_setup_and_auto_k1(dir);
     test_w2_move_k4_coalescing_and_vaes(dir);
     test_w2_l15_budget_and_dirty_promote_invariant_50(dir);
     test_w2_l15_incompressible_bypass(dir);

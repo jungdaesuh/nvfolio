@@ -676,23 +676,30 @@ class ColdReclaimTests(unittest.TestCase):
             f'exec /usr/bin/readlink "$@"',
         )
 
-        # Copy script into sandbox and override only _is_block_dev / zram0 sysfs checks for hostless dry-run.
-        src = script.read_text()
-        patched = src.replace(
-            "_is_block_dev() {\n    [[ -b \"$1\" ]]\n}",
-            f'_is_block_dev() {{ [[ "$1" == "{part_link}" || "$1" == "{dev_path}" ]]; }}',
-        )
-        patched = patched.replace(
-            "verify_zram0_backing_dev() {",
-            "verify_zram0_backing_dev() {\n    return 0",
-        )
-        if swap_active:
-            patched = patched.replace(
-                "is_swap_active() {",
-                f'is_swap_active() {{\n    if [[ "$1" == "{dev_path}" ]]; then return 0; fi',
+        # Copy script and shared helper library into sandbox, overriding only _is_block_dev / zram0 sysfs checks.
+        def _patch_src(text: str) -> str:
+            p = text.replace(
+                "_is_block_dev() {\n    [[ -b \"$1\" ]]\n}",
+                f'_is_block_dev() {{ [[ "$1" == "{part_link}" || "$1" == "{dev_path}" ]]; }}',
             )
+            p = p.replace(
+                "verify_zram0_backing_dev() {",
+                "verify_zram0_backing_dev() {\n    return 0",
+            )
+            if swap_active:
+                p = p.replace(
+                    "is_swap_active() {",
+                    f'is_swap_active() {{\n    if [[ "$1" == "{dev_path}" ]]; then return 0; fi',
+                )
+            return p
+
+        lib_sh = script.parent / "lib_swap_migration.sh"
+        sb_lib = root / lib_sh.name
+        sb_lib.write_text(_patch_src(lib_sh.read_text()))
+        sb_lib.chmod(0o644)
+
         sb_script = root / script.name
-        sb_script.write_text(patched)
+        sb_script.write_text(_patch_src(script.read_text()))
         sb_script.chmod(0o755)
 
         env = os.environ.copy()
@@ -771,21 +778,23 @@ class ColdReclaimTests(unittest.TestCase):
             good_psi.write_text("some avg10=1.25 avg60=0.50 avg300=0.10 total=99\n")
             bad_psi = root / "psi_bad"
             bad_psi.write_text("some avg10=NaN total=0\n")
+            lib_sh = ops_dir / "lib_swap_migration.sh"
             for script in (apply_sh, rollback_sh):
-                probe = subprocess.run(
-                    [
-                        "bash", "-c",
-                        f"eval \"$(sed -n '/^is_swap_active()/,/^}}/p; /^other_swap_free_kib()/,/^}}/p; /^swap_used_kib()/,/^}}/p; /^read_host_psi_avg10()/,/^}}/p' {script})\"; "
-                        f"is_swap_active /swapfile {fake_swaps} && a=1 || a=0; "
-                        f"is_swap_active /swapfile.stage {fake_swaps} && b=1 || b=0; "
-                        f"p_ok=$(read_host_psi_avg10 {good_psi}); "
-                        f"read_host_psi_avg10 {bad_psi} >/dev/null && pb=0 || pb=1; "
-                        f"read_host_psi_avg10 {root / 'no_psi'} >/dev/null && pm=0 || pm=1; "
-                        f"echo \"$(other_swap_free_kib /dev/nvme9n1p2 {fake_swaps}) $(swap_used_kib /dev/nvme9n1p2 {fake_swaps}) $(other_swap_free_kib /swapfile {fake_swaps}) $a $b $p_ok $pb $pm\"",
-                    ],
-                    capture_output=True, text=True, check=True,
-                )
-                self.assertEqual(probe.stdout.strip(), f"{4*1048576} {15*1048576} {49*1048576} 1 0 1.25 1 1")
+                self.assertIn('source "${SCRIPT_DIR}/lib_swap_migration.sh"', script.read_text())
+            probe = subprocess.run(
+                [
+                    "bash", "-c",
+                    f"source '{lib_sh}'; "
+                    f"is_swap_active /swapfile {fake_swaps} && a=1 || a=0; "
+                    f"is_swap_active /swapfile.stage {fake_swaps} && b=1 || b=0; "
+                    f"p_ok=$(read_host_psi_avg10 {good_psi}); "
+                    f"read_host_psi_avg10 {bad_psi} >/dev/null && pb=0 || pb=1; "
+                    f"read_host_psi_avg10 {root / 'no_psi'} >/dev/null && pm=0 || pm=1; "
+                    f"echo \"$(other_swap_free_kib /dev/nvme9n1p2 {fake_swaps}) $(swap_used_kib /dev/nvme9n1p2 {fake_swaps}) $(other_swap_free_kib /swapfile {fake_swaps}) $a $b $p_ok $pb $pm\"",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(probe.stdout.strip(), f"{4*1048576} {15*1048576} {49*1048576} 1 0 1.25 1 1")
 
             # 3) Verify rollback validate_backup_file rejects missing, empty, symlink, and /dev/null.
             ok_file = root / "ok.conf"
@@ -800,7 +809,7 @@ class ColdReclaimTests(unittest.TestCase):
                 p_val = subprocess.run(
                     [
                         "bash", "-c",
-                        f"eval \"$(sed -n '/^validate_backup_file()/,/^}}/p' {rollback_sh})\"; validate_backup_file '{path}'",
+                        f"source '{lib_sh}'; validate_backup_file '{path}'",
                     ],
                     capture_output=True, text=True,
                 )
@@ -809,10 +818,7 @@ class ColdReclaimTests(unittest.TestCase):
             # 4) Verify B5 verify_raw_partition_safe unconditionally using mocked SYS_BLOCK_ROOT (DS-Sys R4 Adv 2).
             mock_sys = root / "mock_sys"
             (mock_sys / "nvme9n1p2" / "holders").mkdir(parents=True)
-            helper_def = (
-                f"MODE=dry-run; SYS_BLOCK_ROOT='{mock_sys}'; "
-                f"eval \"$(sed -n '/^_is_block_dev()/,/^}}/p; /^is_swap_active()/,/^}}/p; /^verify_raw_partition_safe()/,/^}}/p' {apply_sh})\"; "
-            )
+            helper_def = f"MODE=dry-run; SYS_BLOCK_ROOT='{mock_sys}'; source '{lib_sh}'; "
             p_notblk = subprocess.run(["bash", "-c", helper_def + f"verify_raw_partition_safe '{ok_file}' 0"], capture_output=True, text=True)
             self.assertNotEqual(p_notblk.returncode, 0)
 
@@ -1291,6 +1297,7 @@ class ColdReclaimTests(unittest.TestCase):
             self.assertIn("net_proj_other_free=", p_dry.stdout)
 
             # 3) Test apply_swap_migration.sh cleanup_on_abort removes partially created inactive STAGE_SWAP on fallocate failure.
+            lib_sh = ops_dir / "lib_swap_migration.sh"
             partial_stage = root / "stage.partial"
             p_apply_trap = subprocess.run(
                 [
@@ -1298,7 +1305,8 @@ class ColdReclaimTests(unittest.TestCase):
                     f"set -euo pipefail; "
                     f"MODE=execute; APPLY_SUCCEEDED=0; STAGE_SWAP_CREATED=0; CLEANUP_TEMP_FILES=(); "
                     f"STAGE_SWAP='{partial_stage}'; SCRIPT_DIR='{ops_dir}'; NVME0_PARTUUID='{test_uuid}'; "
-                    f"eval \"$(sed -n '/^is_swap_active()/,/^}}/p; /^swap_used_kib()/,/^}}/p; /^cleanup_on_abort()/,/^}}/p' {apply_sh})\"; "
+                    f"source '{lib_sh}'; "
+                    f"eval \"$(sed -n '/^cleanup_on_abort()/,/^}}/p' {apply_sh})\"; "
                     f"is_swap_active() {{ return 1; }}; "
                     f"trap cleanup_on_abort EXIT; "
                     f"STAGE_SWAP_CREATED=1; echo partial > \"$STAGE_SWAP\"; exit 1",
@@ -1316,6 +1324,7 @@ class ColdReclaimTests(unittest.TestCase):
                     "bash", "-c",
                     f"set -euo pipefail; MODE=execute; ROLLBACK_SUCCEEDED=0; ROLLBACK_STAGE_CREATED=1; "
                     f"STAGE_SWAP='{rb_partial}'; SCRIPT_DIR='{ops_dir}'; BACKUP_DIR='{root}'; NVME0_PARTUUID='{test_uuid}'; "
+                    f"source '{lib_sh}'; "
                     f"eval \"$(sed -n '/^cleanup_on_abort()/,/^}}/p' {rollback_sh})\"; "
                     f"is_swap_active() {{ return 1; }}; "
                     f"trap cleanup_on_abort EXIT; echo partial > \"$STAGE_SWAP\"; exit 1",
@@ -1332,6 +1341,7 @@ class ColdReclaimTests(unittest.TestCase):
                     "bash", "-c",
                     f"set -euo pipefail; MODE=execute; ROLLBACK_SUCCEEDED=0; ROLLBACK_STAGE_CREATED=1; "
                     f"STAGE_SWAP='{rb_active}'; SCRIPT_DIR='{ops_dir}'; BACKUP_DIR='{root}'; NVME0_PARTUUID='{test_uuid}'; "
+                    f"source '{lib_sh}'; "
                     f"eval \"$(sed -n '/^cleanup_on_abort()/,/^}}/p' {rollback_sh})\"; "
                     f"is_swap_active() {{ return 0; }}; swap_used_kib() {{ echo 1048576; }}; check_evac_headroom_live() {{ return 1; }}; "
                     f"trap cleanup_on_abort EXIT; exit 1",
@@ -1349,6 +1359,7 @@ class ColdReclaimTests(unittest.TestCase):
                     "bash", "-c",
                     f"set -euo pipefail; MODE=execute; ROLLBACK_SUCCEEDED=0; ROLLBACK_STAGE_CREATED=0; "
                     f"STAGE_SWAP='{rb_adopted}'; SCRIPT_DIR='{ops_dir}'; BACKUP_DIR='{root}'; NVME0_PARTUUID='{test_uuid}'; "
+                    f"source '{lib_sh}'; "
                     f"eval \"$(sed -n '/^cleanup_on_abort()/,/^}}/p' {rollback_sh})\"; "
                     f"trap cleanup_on_abort EXIT; exit 1",
                 ],
@@ -1370,7 +1381,7 @@ class ColdReclaimTests(unittest.TestCase):
             p_env = subprocess.run(
                 [
                     "bash", "-c",
-                    f"eval \"$(sed -n '/^read_state_env_key()/,/^}}/p' {rollback_sh})\"; "
+                    f"source '{lib_sh}'; "
                     f"echo \"$(read_state_env_key '{state_env}' PRE_ZSWAP_ENABLED N) "
                     f"$(read_state_env_key '{state_env}' PRE_MTHP_64K_ENABLED never) "
                     f"$(read_state_env_key '{state_env}' PRE_SWAPFILE_UNIT_EXISTED 1) "
@@ -1388,8 +1399,7 @@ class ColdReclaimTests(unittest.TestCase):
             p_tok = subprocess.run(
                 [
                     "bash", "-c",
-                    f"eval \"$(sed -n '/^read_bracketed_token()/,/^}}/p' {apply_sh})\"; "
-                    f"read_bracketed_token '{mthp_f}'",
+                    f"source '{lib_sh}'; read_bracketed_token '{mthp_f}'",
                 ],
                 capture_output=True, text=True, check=True,
             )
@@ -1486,21 +1496,22 @@ class ColdReclaimTests(unittest.TestCase):
             rb_src.index('verify_partition_unmounted_no_holders "$nvme0_real" 0'),
         )
 
-        # 2) DS-Sys R4 Adv 3 & 4: assert tools directly inside require_tools() body AND test require_tools failure on stripped PATH.
-        apply_req_fn = subprocess.run(
-            ["sed", "-n", "/^require_tools()/,/^}/p", str(apply_sh)],
-            capture_output=True, text=True, check=True,
-        ).stdout
-        rb_req_fn = subprocess.run(
-            ["sed", "-n", "/^require_tools()/,/^}/p", str(rollback_sh)],
-            capture_output=True, text=True, check=True,
-        ).stdout
+        # 2) DS-Sys R4 Adv 3 & 4: assert tools directly inside lib_swap_migration.sh + script call sites AND test stripped PATH.
+        lib_sh = ops_dir / "lib_swap_migration.sh"
+        lib_src = lib_sh.read_text()
+        apply_src = apply_sh.read_text()
+        apply_req_line = next((ln for ln in apply_src.splitlines() if ln.strip().startswith("require_tools")), "")
+        self.assertTrue(apply_req_line, "apply script must call require_tools")
+        self.assertIn("\nrequire_tools\n", rb_src, "rollback script must call require_tools")
         for tool in ("date", "mkdir", "modinfo", "zramctl", "modprobe", "sysctl", "df"):
-            self.assertIn(f" {tool} ", f" {apply_req_fn} ", f"apply require_tools missing {tool}")
+            self.assertTrue(
+                f" {tool} " in f" {lib_src} " or f" {tool} " in f" {apply_req_line} ",
+                f"apply require_tools missing {tool}",
+            )
         for tool in ("zramctl", "modprobe", "sysctl", "df", "wipefs", "blkid", "findmnt"):
-            self.assertIn(f" {tool} ", f" {rb_req_fn} ", f"rollback require_tools missing {tool}")
+            self.assertIn(tool, lib_src, f"rollback require_tools missing {tool}")
         p_missing_tool = subprocess.run(
-            ["bash", "-c", f"PATH=/nonexistent\n{apply_req_fn}\nrequire_tools"],
+            ["bash", "-c", f"source '{lib_sh}'\nPATH=/nonexistent\n{apply_req_line}"],
             capture_output=True, text=True,
         )
         self.assertNotEqual(p_missing_tool.returncode, 0, "require_tools must fail when required tools are missing")
@@ -1515,10 +1526,7 @@ class ColdReclaimTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td_sys:
             mock_sys = Path(td_sys)
             (mock_sys / "nvme9n1p2" / "holders").mkdir(parents=True)
-            rb_fn = (
-                f"set -euo pipefail; SYS_BLOCK_ROOT='{mock_sys}'; "
-                f"eval \"$(sed -n '/^verify_partition_unmounted_no_holders()/,/^}}/p' {rollback_sh})\"; "
-            )
+            rb_fn = f"set -euo pipefail; SYS_BLOCK_ROOT='{mock_sys}'; source '{lib_sh}'; "
             # (a) Step 0 (allow_active_swap=1): active [SWAP] in /proc/swaps + swap fstype -> PASS (both dry-run and execute).
             for mode in ("dry-run", "execute"):
                 p_ok = subprocess.run(
@@ -2481,6 +2489,7 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             dst.chmod(0o755)
             return dst
 
+        _rewrite(ops_dir / "lib_swap_migration.sh")
         apply_sb = _rewrite(ops_dir / "apply_swap_migration.sh")
         rb_sb = _rewrite(ops_dir / "rollback_swap_migration.sh")
         env = os.environ.copy()
@@ -2530,25 +2539,24 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
                 f"{sf_orig}\tfile\t{32 * 1048576}\t{10 * 1048576}\t10\n"
                 f"/dev/other0\tpartition\t{16 * 1048576}\t{2 * 1048576}\t10\n"
             )
-            for script in (apply_sh, rb_sh):
-                probe = subprocess.run(
-                    [
-                        "bash", "-c",
-                        f"eval \"$(sed -n '/^is_swap_active()/,/^}}/p; /^other_swap_free_kib()/,/^}}/p; /^swap_used_kib()/,/^}}/p' {script})\"; "
-                        f"is_swap_active '{sf_hardlink}' '{swaps_f}' && a=1 || a=0; "
-                        f"is_swap_active '{root}//./active_sf' '{swaps_f}' && b=1 || b=0; "
-                        f"echo \"$a $b $(other_swap_free_kib '{sf_hardlink}' '{swaps_f}') $(swap_used_kib '{sf_hardlink}' '{swaps_f}')\"",
-                    ],
-                    capture_output=True, text=True, check=True,
-                )
-                self.assertEqual(probe.stdout.strip(), f"1 1 {14 * 1048576} {10 * 1048576}")
+            lib_sh = ops_dir / "lib_swap_migration.sh"
+            probe = subprocess.run(
+                [
+                    "bash", "-c",
+                    f"source '{lib_sh}'; "
+                    f"is_swap_active '{sf_hardlink}' '{swaps_f}' && a=1 || a=0; "
+                    f"is_swap_active '{root}//./active_sf' '{swaps_f}' && b=1 || b=0; "
+                    f"echo \"$a $b $(other_swap_free_kib '{sf_hardlink}' '{swaps_f}') $(swap_used_kib '{sf_hardlink}' '{swaps_f}')\"",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(probe.stdout.strip(), f"1 1 {14 * 1048576} {10 * 1048576}")
 
             # 3) M19a: Pure-bash systemd_escape_swap_unit fallback matches real host systemd-escape across tricky paths.
             for p_in in ("/swapfile", "/var/swapfile", "/mnt/my-disk/swap.file", "/.hidden", "/var/.hidden", "/var/a+b", "/var/swap_1"):
                 expected = subprocess.check_output(["systemd-escape", "--path", "--suffix=swap", "--", p_in], text=True).strip()
-                fn_src = subprocess.check_output(["sed", "-n", "/^systemd_escape_swap_unit()/,/^}/p", str(apply_sh)], text=True)
                 fb_out = subprocess.check_output(
-                    ["bash", "-c", f"command() {{ return 1; }}\n{fn_src}\nsystemd_escape_swap_unit '{p_in}'"],
+                    ["bash", "-c", f"source '{lib_sh}'\ncommand() {{ return 1; }}\nsystemd_escape_swap_unit '{p_in}'"],
                     text=True,
                 ).strip()
                 self.assertEqual(fb_out, expected, f"pure-bash fallback mismatch for {p_in}")
@@ -2761,6 +2769,139 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
                 cr.discover_tmux_scopes(app, sample_sec=1.5, proc_root=proc)
             self.assertEqual(cm_file_sym.exception.errno, errno.ELOOP)
             self.assertEqual(_fd_count(), fds_start, "FD leak after memory.current symlink ELOOP!")
+
+    def test_p3s3_generative_5_point_partition_guard_property_suite(self) -> None:
+        """120 randomized trials each for rollback & apply 5-point partition guards in lib_swap_migration.sh + mutation gates."""
+        lib_sh = Path(__file__).resolve().parent / "ops" / "swap-migration" / "lib_swap_migration.sh"
+        rng = random.Random(20261207)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_blk = root / "sys_block"
+            (sys_blk / "nvme9n1p2/holders").mkdir(parents=True)
+            hfile = sys_blk / "nvme9n1p2/holders/dm-0"
+
+            def _eval_guard(
+                fn_name: str,
+                *,
+                mode: str,
+                fm_rc: int,
+                has_holder: bool,
+                blk_type: str,
+                blk_fstype: str,
+                blk_mnt: str,
+                bk_rc: int,
+                bk_out: str,
+                swap_active: bool,
+                flag_arg: int,
+            ) -> int:
+                if has_holder:
+                    hfile.write_text("")
+                elif hfile.exists():
+                    hfile.unlink()
+                script = (
+                    f"set -euo pipefail; MODE={mode!r}; SYS_BLOCK_ROOT={str(sys_blk)!r};\n"
+                    f"source '{lib_sh}'\n"
+                    f"_is_block_dev() {{ return 0; }}\n"
+                    f"findmnt() {{ return {fm_rc}; }}\n"
+                    f"is_swap_active() {{ return {0 if swap_active else 1}; }}\n"
+                    f"lsblk() {{ printf 'TYPE=\"%s\" FSTYPE=\"%s\" MOUNTPOINTS=\"%s\"\\n' {blk_type!r} {blk_fstype!r} {blk_mnt!r}; }}\n"
+                    f"blkid() {{ printf '%s\\n' {bk_out!r}; return {bk_rc}; }}\n"
+                    f"{fn_name} /dev/nvme9n1p2 {flag_arg}\n"
+                )
+                return subprocess.run(["bash", "-c", script], capture_output=True, text=True).returncode
+
+            rb_pass = 0
+            ap_pass = 0
+            for _ in range(120):
+                mode = rng.choice(["dry-run", "execute"])
+                fm_rc = rng.choice([0, 1, 1, 1, 2])
+                has_holder = rng.choice([False, False, False, True])
+                blk_type = rng.choice(["part", "part", "part", "disk", "lvm"])
+                blk_fstype = rng.choice(["", "", "swap", "ext4", "crypto_LUKS"])
+                blk_mnt = rng.choice(["", "", "[SWAP]", "/mnt/data", "[SWAP]\\x0a/mnt/bind"])
+                bk_rc = rng.choice([0, 2, 2, 4])
+                bk_out = rng.choice(["", "", "swap", "ext4"]) if bk_rc == 0 else ""
+                swap_active = rng.choice([False, False, True])
+                flag_arg = rng.choice([0, 1])
+
+                expected_rb = (
+                    fm_rc == 1
+                    and not has_holder
+                    and blk_type == "part"
+                    and blk_fstype in ("", "swap")
+                    and (blk_mnt == "" or (flag_arg == 1 and blk_mnt == "[SWAP]" and swap_active))
+                    and (mode != "execute" or (bk_rc in (0, 2) and bk_out in ("", "swap")))
+                )
+                rc_rb = _eval_guard(
+                    "verify_partition_unmounted_no_holders",
+                    mode=mode, fm_rc=fm_rc, has_holder=has_holder, blk_type=blk_type,
+                    blk_fstype=blk_fstype, blk_mnt=blk_mnt, bk_rc=bk_rc, bk_out=bk_out,
+                    swap_active=swap_active, flag_arg=flag_arg,
+                )
+                self.assertEqual(rc_rb == 0, expected_rb)
+                if expected_rb:
+                    rb_pass += 1
+
+                expected_ap = (
+                    not swap_active
+                    and fm_rc == 1
+                    and not has_holder
+                    and blk_type == "part"
+                    and blk_mnt == ""
+                    and (blk_fstype == "" or (flag_arg == 1 and blk_fstype == "swap"))
+                    and bk_rc in (0, 2)
+                    and (bk_out == "" or (flag_arg == 1 and bk_out == "swap"))
+                )
+                rc_ap = _eval_guard(
+                    "verify_raw_partition_safe",
+                    mode=mode, fm_rc=fm_rc, has_holder=has_holder, blk_type=blk_type,
+                    blk_fstype=blk_fstype, blk_mnt=blk_mnt, bk_rc=bk_rc, bk_out=bk_out,
+                    swap_active=swap_active, flag_arg=flag_arg,
+                )
+                self.assertEqual(rc_ap == 0, expected_ap)
+                if expected_ap:
+                    ap_pass += 1
+
+            self.assertGreater(rb_pass, 0, "rollback partition-guard property suite must exercise positive cases")
+            self.assertGreater(ap_pass, 0, "apply partition-guard property suite must exercise positive cases")
+
+            # Mutation gates: flipping allow_active=0 -> 1 falsely accepts active [SWAP]; flipping allow_swap_sig=0 -> 1 falsely accepts swap!
+            self.assertNotEqual(
+                _eval_guard(
+                    "verify_partition_unmounted_no_holders",
+                    mode="execute", fm_rc=1, has_holder=False, blk_type="part",
+                    blk_fstype="swap", blk_mnt="[SWAP]", bk_rc=0, bk_out="swap",
+                    swap_active=True, flag_arg=0,
+                ),
+                0,
+            )
+            self.assertEqual(
+                _eval_guard(
+                    "verify_partition_unmounted_no_holders",
+                    mode="execute", fm_rc=1, has_holder=False, blk_type="part",
+                    blk_fstype="swap", blk_mnt="[SWAP]", bk_rc=0, bk_out="swap",
+                    swap_active=True, flag_arg=1,
+                ),
+                0,
+            )
+            self.assertNotEqual(
+                _eval_guard(
+                    "verify_raw_partition_safe",
+                    mode="dry-run", fm_rc=1, has_holder=False, blk_type="part",
+                    blk_fstype="swap", blk_mnt="", bk_rc=0, bk_out="swap",
+                    swap_active=False, flag_arg=0,
+                ),
+                0,
+            )
+            self.assertEqual(
+                _eval_guard(
+                    "verify_raw_partition_safe",
+                    mode="dry-run", fm_rc=1, has_holder=False, blk_type="part",
+                    blk_fstype="swap", blk_mnt="", bk_rc=0, bk_out="swap",
+                    swap_active=False, flag_arg=1,
+                ),
+                0,
+            )
 
 
 def dataclasses_replace_path(sc: cr.ScopeInfo, new_path: Path) -> cr.ScopeInfo:

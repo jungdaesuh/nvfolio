@@ -13,7 +13,7 @@ extern "C" {
  * and Belady-mimicking eviction priority engine (pure computation, zero OS I/O).
  * Combines 2-level per-TID + spatial sub-stream isolation, 4-tier HYBRID-H4
  * prediction (Modular Multi-Stride, shift-invariant DCPT, Bingo 4 MiB spatial
- * read/dirty footprints, 4-way 2-branch IGM-4), Wave-Bloom + Zero-I/O Shadow
+ * footprints, 4-way 2-branch IGM-4), Wave-Bloom + Zero-I/O Shadow
  * Probing, a Pythia-style SARSA depth bandit, and MOCKINGJAY-NVMe eviction.
  *
  * Threading / ownership contract:

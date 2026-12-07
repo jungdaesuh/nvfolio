@@ -31,6 +31,12 @@ static double now_ns(void) {
     return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
 }
 
+static double now_cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+}
+
 static int contains_u64(const uint64_t *arr, size_t n, uint64_t val) {
     for (size_t i = 0; i < n; i++) {
         if (arr[i] == val) return 1;
@@ -1053,6 +1059,70 @@ static void test_m11_m12_m13_subsys_regressions(void) {
     printf("  [PASS] test_m11_m12_m13_subsys_regressions (IGM4/DCPT phase-shift, period-7 sentinel, LA57/62b, 60b-MJ)\n");
 }
 
+/* 8e. Phase 3 Slice 2 regressions: pruned RAM budget, 6-arm bandit max_depth=1 boundary,
+ * sentinel Bingo region-delta transition, and stats reset preserving memory_bytes. */
+static void test_p3s2_pruned_ram_bandit_and_sentinel_bingo(void) {
+    uint64_t out[16];
+
+    /* 1. Pruned RAM footprint strictly below pre-prune 12.18 MiB + stats reset preservation. */
+    predictor_t *p = predictor_create(PRED_POLICY_HYBRID_H4, 262144, 16, 16);
+    CHECK(p != NULL, "P3S2 create failed");
+    predictor_stats_t st0, st1;
+    predictor_get_stats(p, &st0);
+    CHECK(st0.memory_bytes > 0 && st0.memory_bytes <= 12500000u,
+          "P3S2 pruned RAM regressed: %zu B (> 12.5 MB / 11.92 MiB)", st0.memory_bytes);
+    (void)predictor_observe_tid(p, 1, 10, 0, out, 16);
+    predictor_reset_stats(p);
+    predictor_get_stats(p, &st1);
+    CHECK(st1.observations == 0 && st1.memory_bytes == st0.memory_bytes &&
+          st1.current_depth == st0.current_depth,
+          "P3S2 reset_stats lost memory_bytes (%zu vs %zu) or depth (%u vs %u)",
+          st1.memory_bytes, st0.memory_bytes, st1.current_depth, st0.current_depth);
+    predictor_destroy(p);
+
+    /* 2. Bandit 6-arm max_depth=1 boundary (arm 0 fallback must stay bounded to 1). */
+    predictor_t *p1 = predictor_create(PRED_POLICY_HYBRID_H4, 4096, 1, 12);
+    CHECK(p1 != NULL, "P3S2 max_depth=1 create failed");
+    size_t hits_d1 = 0;
+    for (uint64_t i = 0; i < 128; i++) {
+        size_t n = predictor_observe_tid(p1, 5, 100 + i, 0, out, 16);
+        CHECK(n <= 1, "P3S2 max_depth=1 emitted %zu > 1 at step %" PRIu64, n, i);
+        if (i >= 4 && n == 1 && out[0] == 100 + i + 1) hits_d1++;
+        if ((i & 3u) == 0) predictor_feedback_tid(p1, 5, 1);
+    }
+    CHECK(hits_d1 >= 120, "P3S2 max_depth=1 stride accuracy too low: %zu/124", hits_d1);
+    predictor_destroy(p1);
+
+    /* 3. Sentinel Bingo region-delta sync across fresh 4 MiB region entry. */
+    predictor_t *pb = predictor_create(PRED_POLICY_HYBRID_H4, 131072, 8, 14);
+    CHECK(pb != NULL, "P3S2 sentinel Bingo create failed");
+    const uint8_t offs[6] = {0, 5, 13, 29, 41, 55};
+    uint64_t rng = 0x3141592653589793ULL;
+    for (uint64_t reg = 30; reg < 46; reg++) {
+        uint64_t rbase = reg << 6;
+        uint8_t shuf[5] = {5, 13, 29, 41, 55};
+        for (int i = 4; i > 0; i--) {
+            int j = (int)(splitmix64(&rng) % (uint64_t)(i + 1));
+            uint8_t t = shuf[i]; shuf[i] = shuf[j]; shuf[j] = t;
+        }
+        (void)predictor_observe_tid(pb, 9, rbase + offs[0], 0, out, 8);
+        for (int j = 0; j < 5; j++) (void)predictor_observe_tid(pb, 9, rbase + shuf[j], 0, out, 8);
+    }
+    /* Enter unseen region 900 via sentinel with predicted_prev in region 899 (rdelta = +1). */
+    (void)predictor_observe_tid(pb, 10, (899ULL << 6) + 0ULL, 0, out, 8);
+    size_t nsb = predictor_advance_sentinel_tid(pb, 10, (900ULL << 6) + 0ULL,
+                                                (899ULL << 6) + 55ULL, 0, out, 8);
+    size_t sb_hits = 0;
+    for (int j = 1; j < 6; j++) {
+        if (contains_u64(out, nsb, (900ULL << 6) + offs[j])) sb_hits++;
+    }
+    CHECK(sb_hits >= 4, "P3S2 sentinel Bingo region-delta sync failed: %zu/5 hits (nsb=%zu)", sb_hits, nsb);
+    predictor_destroy(pb);
+
+    printf("  [PASS] test_p3s2_pruned_ram_bandit_and_sentinel_bingo (RAM=%zu B, d1=%zu/124, sent_bingo=%zu/5)\n",
+           st0.memory_bytes, hits_d1, sb_hits);
+}
+
 /* 9. Latency & Bounded Memory Benchmark (< 200 ns/fault on Zen 5, <= 12.5 MiB) */
 static void test_latency_and_memory_envelope(void) {
     const uint64_t N = 262144;
@@ -1078,6 +1148,7 @@ static void test_latency_and_memory_envelope(void) {
     }
 
     double t0 = now_ns();
+    double c0 = now_cpu_ns();
     for (size_t i = 0; i < ITERS; i++) {
         uint32_t tid = 1u + (uint32_t)(i & 7u);
         uint64_t pg = (tid <= 4u) ? ((i * 7ULL) % N) : (splitmix64(&rng) % N);
@@ -1085,16 +1156,19 @@ static void test_latency_and_memory_envelope(void) {
         sink += n ? out[0] : 0;
     }
     double dt_ns = now_ns() - t0;
+    double cpu_dt_ns = now_cpu_ns() - c0;
     double ns_per_op = dt_ns / (double)ITERS;
+    double cpu_ns_per_op = cpu_dt_ns / (double)ITERS;
     (void)sink;
 
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
-    CHECK(ns_per_op < 200.0, "Critical-path latency too slow: %.1f ns/fault (limit <200 ns)", ns_per_op);
+    CHECK(ns_per_op < 200.0, "Critical-path latency too slow: wall=%.1f ns/fault cpu=%.1f ns/fault (limit <200 ns)",
+          ns_per_op, cpu_ns_per_op);
 #endif
 
     predictor_destroy(p);
-    printf("  [PASS] test_latency_and_memory_envelope (RAM=%zu B (%.2f MiB) <= 13107200 B, latency=%.1f ns/fault)\n",
-           st.memory_bytes, mib, ns_per_op);
+    printf("  [PASS] test_latency_and_memory_envelope (RAM=%zu B (%.2f MiB) <= 13107200 B, wall=%.1f ns/fault, cpu=%.1f ns/fault)\n",
+           st.memory_bytes, mib, ns_per_op, cpu_ns_per_op);
 }
 
 int main(void) {
@@ -1110,6 +1184,7 @@ int main(void) {
     test_policies_dirty_decay_512tid_and_aba_aging();
     test_m9_dcpt_depth64_and_sentinel_guard();
     test_m11_m12_m13_subsys_regressions();
+    test_p3s2_pruned_ram_bandit_and_sentinel_bingo();
     test_latency_and_memory_envelope();
     printf("ALL PREDICTOR TESTS PASSED.\n");
     return 0;

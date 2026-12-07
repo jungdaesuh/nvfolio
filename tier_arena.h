@@ -17,8 +17,8 @@ extern "C" {
  *     4 KiB sub-folio dirty diff (zero WP traps, up to 16x sparse-write reduction) +
  *     128 KiB coalesced NVMe reads & up to 1 MiB batched UFFDIO_MOVE + unified
  *     DEFER_TASKRUN io_uring event loop.
- *   - Wave 2B: Up to TIER_ARENA_MAX_SHARDS (8; auto default up to 4) strictly
- *     single-threaded disjoint 2 MiB-striped shards (preserving Invariant I-17) +
+ *   - Wave 2B: Up to TIER_ARENA_MAX_SHARDS (8; AUTO default 1) strictly
+ *     single-threaded disjoint contiguous-range shards (preserving Invariant I-17) +
  *     optional 128 KiB dual-file striping.
  *   - Wave 2D: Optional strict-budget L1.5 LZ4 compressed DRAM tier (L1+L1.5 <= budget).
  *   - Legacy Wave 1A UFFDIO_COPY + WP + PG_CLEANING mode retained as selectable fallback.
@@ -49,7 +49,7 @@ typedef struct {
     /* Wave 2 optional extensions (source-compatible when zero-initialized;
      * appended fields require recompilation with this header) */
     tier_engine_mode_t engine_mode;
-    uint32_t num_shards;        /* 0=AUTO (4 shards for 64 KiB MOVE if >=8 stripes & budget>=64, else 1; 2 MiB stripes or 8 MiB for >2 GiB), or 1..8 */
+    uint32_t num_shards;        /* 0=AUTO (1 shard: 1 VMA, unified dynamic DRAM budget), or explicit 1..8 contiguous-range shards */
     uint32_t l15_budget_pct;    /* 0=all-L1, or 1..75 (% of DRAM budget carved out for L1.5 LZ4) */
     const char *backing_path2;  /* Optional 2nd backing file for 128 KiB dual-file striping */
     uint32_t stripe_files;      /* 0/1=single file; 2=auto-stripe <backing_path>.s1 if path2 NULL */
