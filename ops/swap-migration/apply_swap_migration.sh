@@ -303,6 +303,7 @@ Wants=${NVME0_DEV_UNIT}
 What=${NVME0_DEV}
 Priority=10
 Options=discard
+TimeoutSec=infinity
 
 [Install]
 WantedBy=swap.target
@@ -314,8 +315,7 @@ run_cmd systemctl enable --now "$NVME0_SWAP_UNIT"
 # --- Stage 5: Expand swapfile (Priority=10, discard) ---
 echo ""; echo "--- Stage 5: Rebuild ${FINAL_SWAPFILE} at ${FINAL_SWAPFILE_GIB} GiB (Priority=10) ---"
 check_evac_headroom "$FINAL_SWAPFILE" 8 $(( STAGE_SIZE_GIB + nvme0_gib )) "$zram0_init_used_kib" "$zram0_init_free_kib"
-if unit_exists "$SWAPFILE_UNIT"; then run_cmd systemctl stop "$SWAPFILE_UNIT"; fi
-safe_swapoff_and_remove "$FINAL_SWAPFILE" "is STILL active in /proc/swaps; refusing to unlink!"
+safe_swapoff_and_remove "$FINAL_SWAPFILE" "is STILL active in /proc/swaps; refusing to unlink!" "$SWAPFILE_UNIT"
 run_cmd fallocate -l "${FINAL_SWAPFILE_GIB}G" "$FINAL_SWAPFILE"
 run_cmd chmod 0600 "$FINAL_SWAPFILE"
 run_cmd mkswap -L swap-nvme1 "$FINAL_SWAPFILE"
@@ -329,6 +329,7 @@ After=zswap-configure.service
 What=${FINAL_SWAPFILE}
 Priority=10
 Options=discard
+TimeoutSec=infinity
 
 [Install]
 WantedBy=swap.target

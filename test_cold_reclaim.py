@@ -13,6 +13,7 @@ import multiprocessing
 import os
 import random
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -725,8 +726,9 @@ class ColdReclaimTests(unittest.TestCase):
             root = Path(td)
             # 1) Verify apply_swap_migration.sh --dry-run enforces all B4/B5/M13 safety invariants (host-independent).
             sb_apply, env_apply = self._build_swap_migration_sandbox(root, apply_sh, partuuid=test_uuid)
+            sb_backup_root = root / "backups"
             p_dry = subprocess.run(
-                ["bash", str(sb_apply), "--partuuid", test_uuid, "--dry-run"],
+                ["bash", str(sb_apply), "--partuuid", test_uuid, "--backup-root", str(sb_backup_root), "--dry-run"],
                 capture_output=True, text=True, env=env_apply, check=True,
             )
             self.assertIn(
@@ -736,15 +738,17 @@ class ColdReclaimTests(unittest.TestCase):
             self.assertIn("printf %s N > /sys/module/zswap/parameters/enabled", p_dry.stdout)
             self.assertIn("printf N > /sys/module/zswap/parameters/enabled", p_dry.stdout)
             idx_swapoff = p_dry.stdout.find("swapoff -- /swapfile")
+            idx_stop_sf = p_dry.stdout.find("systemctl stop swapfile.swap")
             idx_rm = p_dry.stdout.find("rm -f /swapfile")
             self.assertGreater(idx_swapoff, -1, "apply dry-run missing swapoff -- /swapfile")
-            self.assertGreater(idx_rm, idx_swapoff, "rm -f /swapfile must appear after swapoff -- /swapfile")
+            self.assertGreater(idx_stop_sf, idx_swapoff, "systemctl stop swapfile.swap must appear after swapoff -- /swapfile")
+            self.assertGreater(idx_rm, idx_stop_sf, "rm -f /swapfile must appear after systemctl stop swapfile.swap")
             self.assertIn("verify_raw_partition_safe(/dev/nvme9n1p2, allow_swap=0)", p_dry.stdout)
             self.assertIn("[DRY-RUN] headroom check (/dev/zram0):", p_dry.stdout)
             self.assertIn("MemAvailable=", p_dry.stdout)
             self.assertIn("host_psi_avg10=", p_dry.stdout)
-            self.assertIn("/var/backups/nvfolio-swap/original", p_dry.stdout)
-            self.assertIn("/var/backups/nvfolio-swap/latest", p_dry.stdout)
+            self.assertIn(f"{sb_backup_root}/original", p_dry.stdout)
+            self.assertIn(f"{sb_backup_root}/latest", p_dry.stdout)
             self.assertIn("try-restart earlyoom.service", p_dry.stdout)
             self.assertIn("Priority=10", p_dry.stdout)
 
@@ -2962,6 +2966,92 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
                 ),
                 0,
             )
+
+    def test_swap_migration_swapoff_before_systemctl_stop_and_timeout_infinity(self) -> None:
+        """Evacuate swap via direct swapoff BEFORE stopping/disabling .swap units (avoid systemd 90s timeout) + TimeoutSec=infinity."""
+        ops_dir = Path(__file__).resolve().parent / "ops" / "swap-migration"
+        lib_sh = ops_dir / "lib_swap_migration.sh"
+        apply_sh = ops_dir / "apply_swap_migration.sh"
+        rollback_sh = ops_dir / "rollback_swap_migration.sh"
+
+        # 1) Runtime execution order proof of safe_swapoff_and_remove() in lib_swap_migration.sh.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            trace = td_path / "calls.log"
+            fake_sf = td_path / "swapfile"
+            fake_sf.write_bytes(b"swap")
+            script = (
+                f"set -euo pipefail\n"
+                f"MODE=execute\n"
+                f"source {shlex.quote(str(lib_sh))}\n"
+                f"ACTIVE=1\n"
+                f"is_swap_active() {{ [[ $ACTIVE -eq 1 ]]; }}\n"
+                f"unit_exists() {{ return 0; }}\n"
+                f"run_cmd() {{\n"
+                f"  printf '%s\\n' \"$*\" >> {shlex.quote(str(trace))}\n"
+                f"  if [[ \"$1\" == 'swapoff' ]]; then ACTIVE=0; fi\n"
+                f"  if [[ \"$1\" == 'rm' ]]; then command rm -f \"$3\"; fi\n"
+                f"}}\n"
+                f"safe_swapoff_and_remove {shlex.quote(str(fake_sf))} 'still active' swapfile.swap\n"
+            )
+            res = subprocess.run(["bash", "-c", script], text=True, capture_output=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = [ln.strip() for ln in trace.read_text().splitlines() if ln.strip()]
+            self.assertEqual(
+                calls,
+                [
+                    f"swapoff -- {fake_sf}",
+                    "systemctl stop swapfile.swap",
+                    f"rm -f {fake_sf}",
+                ],
+                f"Expected swapoff -> systemctl stop -> rm order, got: {calls}",
+            )
+            self.assertFalse(fake_sf.exists())
+
+            # Negative check: if swap remains active after swapoff+stop, refuse rm -f.
+            fake_sf2 = td_path / "swapfile2"
+            fake_sf2.write_bytes(b"swap")
+            trace2 = td_path / "calls2.log"
+            script2 = (
+                f"set -euo pipefail\n"
+                f"MODE=execute\n"
+                f"source {shlex.quote(str(lib_sh))}\n"
+                f"is_swap_active() {{ return 0; }}\n"
+                f"unit_exists() {{ return 0; }}\n"
+                f"run_cmd() {{ printf '%s\\n' \"$*\" >> {shlex.quote(str(trace2))}; }}\n"
+                f"safe_swapoff_and_remove {shlex.quote(str(fake_sf2))} 'still active' swapfile.swap\n"
+            )
+            res2 = subprocess.run(["bash", "-c", script2], text=True, capture_output=True, check=False)
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertTrue(fake_sf2.exists(), "rm -f must not run when swap stays active")
+            self.assertNotIn("rm -f", trace2.read_text())
+
+        # 2) Verify both apply and rollback scripts enforce swapoff-before-unit-stop and TimeoutSec=infinity.
+        apply_txt = apply_sh.read_text()
+        self.assertGreaterEqual(
+            apply_txt.count("TimeoutSec=infinity"), 2,
+            "Both generated .swap units in apply_swap_migration.sh must set TimeoutSec=infinity",
+        )
+        self.assertIn('safe_swapoff_and_remove "$FINAL_SWAPFILE"', apply_txt)
+        self.assertIn('"$SWAPFILE_UNIT"', apply_txt)
+        self.assertNotRegex(
+            apply_txt,
+            r'systemctl stop "\$SWAPFILE_UNIT"\n\s*safe_swapoff_and_remove',
+            "apply_swap_migration.sh must not stop SWAPFILE_UNIT before swapoff",
+        )
+
+        rb_txt = rollback_sh.read_text()
+        idx_swapoff_nvme = rb_txt.index('run_cmd swapoff -- "$nvme0_real"')
+        idx_disable_nvme = rb_txt.index('run_cmd systemctl disable --now "$NVME0_SWAP_UNIT"')
+        self.assertLess(
+            idx_swapoff_nvme, idx_disable_nvme,
+            "rollback_swap_migration.sh must swapoff nvme0_real BEFORE systemctl disable --now",
+        )
+        self.assertNotRegex(
+            rb_txt,
+            r'systemctl stop "\$SWAPFILE_UNIT"\n\s*safe_swapoff_and_remove',
+            "rollback_swap_migration.sh must not stop SWAPFILE_UNIT before swapoff",
+        )
 
 
 def dataclasses_replace_path(sc: cr.ScopeInfo, new_path: Path) -> cr.ScopeInfo:

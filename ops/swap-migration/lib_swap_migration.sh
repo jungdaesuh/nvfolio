@@ -273,9 +273,12 @@ swap_device_priority() {
 }
 
 safe_swapoff_and_remove() {
-    local target="$1" fail_msg="${2:-still active in /proc/swaps; refusing rm -f.}"
+    local target="$1" fail_msg="${2:-still active in /proc/swaps; refusing rm -f.}" stop_unit="${3:-}"
     if [[ "$MODE" == "dry-run" ]] || is_swap_active "$target"; then
         run_cmd swapoff -- "$target"
+    fi
+    if [[ -n "$stop_unit" ]] && unit_exists "$stop_unit"; then
+        run_cmd systemctl stop "$stop_unit"
     fi
     if [[ "$MODE" == "execute" ]] && is_swap_active "$target"; then
         die "${target} ${fail_msg}"

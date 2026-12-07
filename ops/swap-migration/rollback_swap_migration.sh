@@ -269,8 +269,8 @@ if (( zram_still_attached == 1 )); then
     fi
 else
     if [[ "$MODE" == "dry-run" ]] || is_swap_active "$nvme0_real"; then ensure_headroom_for "$nvme0_real"; fi
-    if [[ "$MODE" == "dry-run" ]] || unit_exists "$NVME0_SWAP_UNIT"; then run_cmd systemctl disable --now "$NVME0_SWAP_UNIT"; fi
     if [[ "$MODE" == "dry-run" ]] || is_swap_active "$nvme0_real"; then run_cmd swapoff -- "$nvme0_real"; fi
+    if [[ "$MODE" == "dry-run" ]] || unit_exists "$NVME0_SWAP_UNIT"; then run_cmd systemctl disable --now "$NVME0_SWAP_UNIT"; fi
     run_cmd rm -f "/etc/systemd/system/${NVME0_SWAP_UNIT}"
     if [[ "$MODE" == "execute" ]]; then
         if is_swap_active "$nvme0_real"; then die "${nvme0_real} still active in /proc/swaps; refusing wipefs."; fi
@@ -306,8 +306,7 @@ cur_sf_bytes=0
 if [[ -f "$FINAL_SWAPFILE" && ! -L "$FINAL_SWAPFILE" ]]; then cur_sf_bytes="$(stat -c %s "$FINAL_SWAPFILE" 2>/dev/null || echo 0)"; fi
 if [[ "$MODE" == "dry-run" ]] || (( cur_sf_bytes != ORIG_SWAPFILE_GIB * 1073741824 )); then
     ensure_headroom_for "$FINAL_SWAPFILE"
-    if unit_exists "$SWAPFILE_UNIT"; then run_cmd systemctl stop "$SWAPFILE_UNIT"; fi
-    safe_swapoff_and_remove "$FINAL_SWAPFILE"
+    safe_swapoff_and_remove "$FINAL_SWAPFILE" "still active in /proc/swaps; refusing rm -f." "$SWAPFILE_UNIT"
     run_cmd fallocate -l "${ORIG_SWAPFILE_GIB}G" "$FINAL_SWAPFILE"
     run_cmd chmod 0600 "$FINAL_SWAPFILE"
     run_cmd mkswap "$FINAL_SWAPFILE"
