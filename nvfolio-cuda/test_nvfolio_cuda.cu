@@ -2137,6 +2137,10 @@ static void *n5_per_thread_reader(void *p) {
     return NULL;
 }
 
+#if defined(NVFOLIO_TEST_HOOKS) && NVFOLIO_TEST_HOOKS
+extern "C" void nvfolio_cuda_test_set_flush_delay_ns(uint64_t delay_ns);
+#endif
+
 typedef struct {
     nvfolio_cuda_t *ctx;
     const char *path;
@@ -2338,6 +2342,11 @@ static void test_18_n5_n6_n7_stream_id_flush_and_dirty_isolation(const char *tes
         CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, sw) == 0, "T18-B warmup release failed");
         CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "T18-B warmup flush failed");
 
+#if defined(NVFOLIO_TEST_HOOKS) && NVFOLIO_TEST_HOOKS
+        /* Widen the post-unlock preemption window (30ms) so an unserialized sibling flusher
+         * deterministically overtakes Flusher 1 if ctx->flushing serialization regresses. */
+        nvfolio_cuda_test_set_flush_delay_ns(30000000ULL);
+#endif
         for (int round = 0; round < 4; round++) {
             uint64_t gen = 182ULL + (uint64_t)round;
             CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 1, &p0) == 0, "T18-B acquire(0) failed");
@@ -2382,6 +2391,9 @@ static void test_18_n5_n6_n7_stream_id_flush_and_dirty_isolation(const char *tes
                        round, h_errs);
             CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "T18-B release(0) failed");
         }
+#if defined(NVFOLIO_TEST_HOOKS) && NVFOLIO_TEST_HOOKS
+        nvfolio_cuda_test_set_flush_delay_ns(0ULL);
+#endif
 
         CHECK_CUDA(cudaStreamDestroy(sw));
         CHECK_CUDA(cudaFree(d_errs));

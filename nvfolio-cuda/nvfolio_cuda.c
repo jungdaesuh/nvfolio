@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef NVFOLIO_CUDA_USE_CUFILE
@@ -2530,6 +2531,14 @@ int nvfolio_cuda_pool_warm(nvfolio_cuda_t *ctx, const uint64_t *pages, size_t co
     return first_err;
 }
 
+#if defined(NVFOLIO_TEST_HOOKS) && NVFOLIO_TEST_HOOKS
+static uint64_t g_test_flush_post_unlock_delay_ns = 0;
+
+void nvfolio_cuda_test_set_flush_delay_ns(uint64_t delay_ns) {
+    __atomic_store_n(&g_test_flush_post_unlock_delay_ns, delay_ns, __ATOMIC_RELEASE);
+}
+#endif
+
 int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
     if (!ctx || ctx->vram_pool_pages == 0) return -EINVAL;
 
@@ -2588,6 +2597,21 @@ int nvfolio_cuda_pool_flush(nvfolio_cuda_t *ctx) {
         ctx->flushing = 1;
     }
     pthread_mutex_unlock(&ctx->pool_mu);
+#if defined(NVFOLIO_TEST_HOOKS) && NVFOLIO_TEST_HOOKS
+    {
+        uint64_t delay_ns = __atomic_load_n(&g_test_flush_post_unlock_delay_ns, __ATOMIC_ACQUIRE);
+        if (delay_ns > 0 && n_flush_wait > 0) {
+            struct timespec ts = {
+                (time_t)(delay_ns / 1000000000ULL),
+                (long)(delay_ns % 1000000000ULL),
+            };
+            struct timespec rem;
+            while (nanosleep(&ts, &rem) == -1 && errno == EINTR) {
+                ts = rem;
+            }
+        }
+    }
+#endif
 
     int rc = ev_rc;
     if (rc == 0 && n_dirty > 0) {
