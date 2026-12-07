@@ -1,0 +1,53 @@
+# Hardened least-privilege systemd template unit for nvfoliod (Zero-UFFD Predictive Swap Daemon).
+# EXAMPLE ONLY — do NOT install automatically to /etc/systemd/system/ without operator review.
+#
+# When deployed by an operator, install as a systemd template unit named `nvfoliod@.service`
+# (so `%i` expands to the explicitly authorized target PID via `systemctl start nvfoliod@<PID>`).
+# Never run without explicit target PID scoping.
+
+[Unit]
+Description=nvfolio Zero-UFFD Predictive Swap Daemon (nvfoliod) for PID %i
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/nvfoliod --bpf /usr/local/lib/nvfolio/nvfoliod_bpf.o --folio-kb 64 --depth 32 --stats --pid %i
+# Never auto-restart a bare-PID instance: PID reuse after target exit could rebind an unrelated process.
+Restart=no
+TimeoutStopSec=5s
+KillSignal=SIGTERM
+
+# Least-privilege Linux capabilities:
+#   CAP_BPF        : load CO-RE fentry/do_swap_page eBPF program & ringbuf
+#   CAP_PERFMON    : attach BTF tracing trampoline / optional hardware PMU telemetry
+#   CAP_SYS_PTRACE : read target /proc/<pid>/maps and pass PTRACE_MODE_READ_FSCREDS for process_madvise(2)
+#   CAP_SYS_NICE   : required by Linux process_madvise(2) for cross-process MADV_WILLNEED/MADV_COLD/MADV_PAGEOUT
+User=nvfoliod
+Group=nvfoliod
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_SYS_NICE
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_SYS_NICE
+NoNewPrivileges=yes
+
+# Filesystem & kernel surface hardening
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Strict resource ceiling (nvfoliod + HYBRID-H4 predictor uses ~12.5 MiB per PID)
+CPUQuota=100%
+MemoryMax=128M
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target

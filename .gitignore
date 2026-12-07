@@ -1,0 +1,33 @@
+# Compiled objects and binaries
+*.o
+test_memtier
+test_memtier_asan
+test_memtier_tsan
+test_memtier_fi
+test_memtier_w2_asan
+test_memtier_w2_tsan
+test_wave2_arena
+test_wave2_arena_asan
+test_wave2_arena_tsan
+test_predictor
+test_predictor_san
+test_l15_zpool
+test_l15_zpool_asan
+test_vaes_diff
+test_vaes_diff_asan
+bench_memtier
+bench_memtier_v2
+
+# nvfoliod generated artifacts
+nvfoliod/vmlinux.h
+nvfoliod/nvfoliod
+nvfoliod/test_nvfoliod
+nvfoliod/test_nvfoliod_asan
+nvfoliod/bench_nvfoliod
+
+# Python & TLA+ / TLC scratch
+__pycache__/
+*.py[cod]
+states/
+*.tmp
+.DS_Store
