@@ -34,7 +34,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 WORKERS="${TLC_WORKERS:-8}"
 PASSED=0
 FAILED=0
-EXPECTED_TOTAL=24
+EXPECTED_TOTAL=37
 
 run_tlc() {
     local spec="$1"
@@ -134,6 +134,22 @@ check_positive "wave2_recovery_1app_liveness" \
 check_positive "wave2_recovery_2apps_safety" \
     "MemTierWave2_Recovery.tla" "MemTierWave2_Recovery_2apps_safety.cfg" "$WORKERS"
 
+echo "--- Positive Protocol Proofs (Phase 1 v0.1.1: GhostWP + CopyAsyncWB + Nvfoliod + SwapMigration) ---"
+check_positive "arena_ghost_l15_fixed" \
+    "ArenaGhostL15Persistence.tla" "ArenaGhostL15_fixed.cfg" "$WORKERS"
+check_positive "arena_copy_async_wb_fixed" \
+    "ArenaCopyAsyncWB.tla" "ArenaCopyAsyncWB_fixed.cfg" "$WORKERS"
+check_positive "ghost_writable_loss_fixed" \
+    "GhostWritableLoss.tla" "GhostWritableLoss_fixed.cfg" 4
+check_positive "nvfoliod_lifecycle_fixed" \
+    "NvfoliodLifecycleFixed.tla" "NvfoliodLifecycleFixed.cfg" 4
+check_positive "swap_migration_fixed" \
+    "SwapMigrationFixed.tla" "SwapMigrationFixed.cfg" 4
+
+echo "--- Positive Protocol Proofs (Phase 4: Split Batch-Prefetch + Dynamic Multi-Shard Credit Lending) ---"
+check_positive "arena_batch_prefetch_and_lending_fixed" \
+    "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_fixed.cfg" "$WORKERS"
+
 echo "--- Negative Anti-Vacuity Regression Proofs (every known bug MUST fail!) ---"
 check_negative "neg_ce1_zombie_evicting" \
     "ce1_zombie_evicting.tla" "ce1_zombie.cfg" 1 \
@@ -186,6 +202,27 @@ check_negative "neg_w2_maj1_heap_oom_silent_loss" \
 check_negative "neg_w2_sticky_loss_clean_exit" \
     "MemTierWave2_Recovery.tla" "neg_w2_sticky_loss_clean_exit.cfg" 1 \
     "Error: Invariant CleanFlushSafe is violated."
+check_negative "neg_c1_arena_ghost_l15_loss" \
+    "ArenaGhostL15Persistence.tla" "ArenaGhostL15_current.cfg" "$WORKERS" \
+    "Error: Invariant NoSilentDataCorruption is violated."
+check_negative "neg_m1_arena_copy_async_wb" \
+    "ArenaCopyAsyncWB.tla" "ArenaCopyAsyncWB_current.cfg" "$WORKERS" \
+    "Error: Invariant NoSilentDataCorruption is violated."
+check_negative "neg_c1_ghost_writable_loss" \
+    "GhostWritableLoss.tla" "GhostWritableLoss_buggy.cfg" 1 \
+    "Error: Invariant GhostMustBeWriteProtected is violated."
+check_negative "neg_m15_nvfoliod_lifecycle" \
+    "NvfoliodLifecycle.tla" "NvfoliodLifecycle.cfg" 1 \
+    "Error: Invariant NeverDemoteDisallowedVMA is violated."
+check_negative "neg_c2_swap_migration_crash" \
+    "SwapMigrationCrashRecovery.tla" "SwapMigrationCrashRecovery.cfg" 1 \
+    "Error: Invariant NoMissingOptBackupLockout is violated."
+check_negative "neg_p4_direct_budget_transfer_breach" \
+    "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_buggy_budget.cfg" 1 \
+    "Error: Invariant GlobalDramBudgetHeld is violated."
+check_negative "neg_p4_batch_destroy_hang" \
+    "ArenaBatchPrefetch.tla" "ArenaBatchPrefetch_buggy_destroy.cfg" 1 \
+    "Error: Deadlock reached."
 
 echo "=== Formal Gate Summary: evaluated=$((PASSED + FAILED))/$EXPECTED_TOTAL passed=$PASSED failed=$FAILED ==="
 if [[ "$FAILED" -ne 0 || "$PASSED" -ne "$EXPECTED_TOTAL" ]]; then

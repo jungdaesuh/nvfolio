@@ -2,6 +2,7 @@
 #include "tier_arena.h"
 #include "test_util.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -512,7 +513,13 @@ static void run_tiered(const char *dir,
     tier_arena_t *arena = NULL;
     int rc = tier_arena_create(&cfg, &arena);
     if (rc != 0) {
-        fprintf(stderr, "tier_arena_create failed (%s/%s): rc=%d\n", wl2_name(wl), pol_name, rc);
+        int err = rc < 0 ? -rc : rc;
+        fprintf(stderr, "tier_arena_create failed (%s/%s): %s (%d)",
+                wl2_name(wl), pol_name, strerror(err), rc);
+        if (err == EPERM || err == EACCES) {
+            fprintf(stderr, " (check vm.unprivileged_userfaultfd=1 or CAP_SYS_PTRACE)");
+        }
+        fprintf(stderr, "\n");
         exit(1);
     }
 
@@ -604,12 +611,46 @@ static int check_safe_backing_dir(const char *dir) {
     }
 }
 
+static int parse_u64_flag(const char *flag, const char *val, uint64_t min_v, uint64_t max_v, uint64_t *out) {
+    if (!val || val[0] == '\0' || !isdigit((unsigned char)val[0])) {
+        fprintf(stderr, "ERROR: invalid value '%s' for %s (expected unsigned integer in %" PRIu64 "..%" PRIu64 ")\n",
+                val ? val : "(null)", flag, min_v, max_v);
+        return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(val, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v < min_v || v > max_v) {
+        fprintf(stderr, "ERROR: %s '%s' out of range [%" PRIu64 "..%" PRIu64 "]\n",
+                flag, val, min_v, max_v);
+        return -1;
+    }
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static int is_valid_workload_filter(const char *wl_filter) {
+    if (strcmp(wl_filter, "all") == 0) return 1;
+    for (int wi = 0; wi < WL2_COUNT; wi++) {
+        if (strcmp(wl_filter, wl2_name((wl2_t)wi)) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_valid_policy_filter(const char *pol_filter) {
+    return strcmp(pol_filter, "all") == 0 ||
+           strcmp(pol_filter, "none") == 0 ||
+           strcmp(pol_filter, "reactive") == 0 ||
+           strcmp(pol_filter, "readahead") == 0 ||
+           strcmp(pol_filter, "predictive") == 0;
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [--dir PATH] [--arena-mib N] [--dram-pct P] [--iters N]\n"
-            "          [--data-mode incomp|comp3x|both] [--workload all|NAME] [--policy all|none|readahead|predictive]\n"
-            "          [--engine auto|copy|move] [--shards N] [--l15-pct P] [--stripes 1|2] [--depth D]\n",
-            prog);
+            "          [--data-mode incomp|comp3x|both] [--workload all|NAME] [--policy all|none|reactive|readahead|predictive]\n"
+            "          [--engine auto|copy|move] [--shards 0..%u] [--l15-pct 0..75] [--stripes 1|2] [--depth 0..64]\n",
+            prog, TIER_ARENA_MAX_SHARDS);
 }
 
 int main(int argc, char **argv) {
@@ -630,17 +671,37 @@ int main(int argc, char **argv) {
     };
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
-        else if (strcmp(argv[i], "--arena-mib") == 0 && i + 1 < argc) arena_mib = strtoull(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--dram-pct") == 0 && i + 1 < argc) dram_pct = strtoull(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) compute_iters = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--workload") == 0 && i + 1 < argc) wl_filter = argv[++i];
-        else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) pol_filter = argv[++i];
-        else if (strcmp(argv[i], "--shards") == 0 && i + 1 < argc) opts.num_shards = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--l15-pct") == 0 && i + 1 < argc) opts.l15_budget_pct = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--stripes") == 0 && i + 1 < argc) opts.stripe_files = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--depth") == 0 && i + 1 < argc) opts.prefetch_depth = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--engine") == 0 && i + 1 < argc) {
+        uint64_t tmp = 0;
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--arena-mib") == 0 && i + 1 < argc) {
+            if (parse_u64_flag("--arena-mib", argv[++i], 16, 16384, &arena_mib) != 0) return 2;
+        } else if (strcmp(argv[i], "--dram-pct") == 0 && i + 1 < argc) {
+            if (parse_u64_flag("--dram-pct", argv[++i], 1, 99, &dram_pct) != 0) return 2;
+        } else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+            if (parse_u64_flag("--iters", argv[++i], 0, UINT32_MAX, &tmp) != 0) return 2;
+            compute_iters = (uint32_t)tmp;
+        } else if (strcmp(argv[i], "--workload") == 0 && i + 1 < argc) {
+            wl_filter = argv[++i];
+        } else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) {
+            pol_filter = argv[++i];
+            if (strcmp(pol_filter, "reactive") == 0) pol_filter = "none";
+        } else if (strcmp(argv[i], "--shards") == 0 && i + 1 < argc) {
+            if (parse_u64_flag("--shards", argv[++i], 0, TIER_ARENA_MAX_SHARDS, &tmp) != 0) return 2;
+            opts.num_shards = (uint32_t)tmp;
+        } else if (strcmp(argv[i], "--l15-pct") == 0 && i + 1 < argc) {
+            if (parse_u64_flag("--l15-pct", argv[++i], 0, 75, &tmp) != 0) return 2;
+            opts.l15_budget_pct = (uint32_t)tmp;
+        } else if (strcmp(argv[i], "--stripes") == 0 && i + 1 < argc) {
+            if (parse_u64_flag("--stripes", argv[++i], 1, 2, &tmp) != 0) return 2;
+            opts.stripe_files = (uint32_t)tmp;
+        } else if (strcmp(argv[i], "--depth") == 0 && i + 1 < argc) {
+            if (parse_u64_flag("--depth", argv[++i], 0, 64, &tmp) != 0) return 2;
+            opts.prefetch_depth = (uint32_t)tmp;
+        } else if (strcmp(argv[i], "--engine") == 0 && i + 1 < argc) {
             const char *e = argv[++i];
             if (strcmp(e, "auto") == 0) opts.engine_mode = TIER_ENGINE_AUTO;
             else if (strcmp(e, "copy") == 0) opts.engine_mode = TIER_ENGINE_COPY;
@@ -656,6 +717,17 @@ int main(int argc, char **argv) {
             usage(argv[0]);
             return 2;
         }
+    }
+
+    if (!is_valid_workload_filter(wl_filter)) {
+        fprintf(stderr, "ERROR: unknown --workload '%s' (valid: all", wl_filter);
+        for (int wi = 0; wi < WL2_COUNT; wi++) fprintf(stderr, ", %s", wl2_name((wl2_t)wi));
+        fprintf(stderr, ")\n");
+        return 2;
+    }
+    if (!is_valid_policy_filter(pol_filter)) {
+        fprintf(stderr, "ERROR: unknown --policy '%s' (valid: all, none, reactive, readahead, predictive)\n", pol_filter);
+        return 2;
     }
 
     /* Safety guard: forbid writing backing files on /tmp (tmpfs rejects O_DIRECT),
@@ -684,12 +756,15 @@ int main(int argc, char **argv) {
 
     data_mode_t dmodes[2] = {DATA_INCOMP, DATA_COMP3X};
     int denabled[2] = {run_incomp, run_comp3x};
+    uint64_t workloads_run = 0;
+    uint64_t tiered_cases_run = 0;
 
     for (int dm = 0; dm < 2; dm++) {
         if (!denabled[dm]) continue;
         for (int wi = 0; wi < WL2_COUNT; wi++) {
             wl2_t wl = (wl2_t)wi;
             if (strcmp(wl_filter, "all") != 0 && strcmp(wl_filter, wl2_name(wl)) != 0) continue;
+            workloads_run++;
 
             wl2_plan_t pl;
             wl2_plan_init(&pl, wl, num_pages);
@@ -702,16 +777,27 @@ int main(int argc, char **argv) {
                    wl2_name(wl), dmodes[dm] == DATA_INCOMP ? "R1x" : "R3x",
                    "all_dram", dram_sec * 1e3, gib / dram_sec, touches);
 
-            if (strcmp(pol_filter, "all") == 0 || strcmp(pol_filter, "none") == 0)
+            if (strcmp(pol_filter, "all") == 0 || strcmp(pol_filter, "none") == 0) {
                 run_tiered(dir, wl, &pl, PRED_POLICY_NONE, "reactive", num_pages, page_size, budget_pages, dmodes[dm], compute_iters, dram_sec, dram_cs, &opts);
-            if (strcmp(pol_filter, "all") == 0 || strcmp(pol_filter, "readahead") == 0)
+                tiered_cases_run++;
+            }
+            if (strcmp(pol_filter, "all") == 0 || strcmp(pol_filter, "readahead") == 0) {
                 run_tiered(dir, wl, &pl, PRED_POLICY_READAHEAD, "readahead", num_pages, page_size, budget_pages, dmodes[dm], compute_iters, dram_sec, dram_cs, &opts);
-            if (strcmp(pol_filter, "all") == 0 || strcmp(pol_filter, "predictive") == 0)
+                tiered_cases_run++;
+            }
+            if (strcmp(pol_filter, "all") == 0 || strcmp(pol_filter, "predictive") == 0) {
                 run_tiered(dir, wl, &pl, PRED_POLICY_PREDICTIVE, "predictive", num_pages, page_size, budget_pages, dmodes[dm], compute_iters, dram_sec, dram_cs, &opts);
+                tiered_cases_run++;
+            }
             printf("---------------------------------------------------------------------------------------------------------------------------------------------------\n");
 
             wl2_plan_free(&pl);
         }
+    }
+    if (workloads_run == 0 || tiered_cases_run == 0) {
+        fprintf(stderr, "ERROR: matched %" PRIu64 " workloads and %" PRIu64 " tiered policies (expected >=1 each)\n",
+                workloads_run, tiered_cases_run);
+        return 2;
     }
     return 0;
 }

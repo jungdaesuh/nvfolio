@@ -1,7 +1,7 @@
 ---- MODULE MemTierWave2_BidirMove ----
 EXTENDS Naturals, FiniteSets
 
-\* Wave 2 Formal Protocol Specification for /data/code/infra/memtier:
+\* Wave 2 Formal Protocol Specification for nvfolio:
 \* Models ONE disjoint single-threaded shard (preserving Invariant I-17 across K=4 shards)
 \* with:
 \*  1. Bidirectional UFFDIO_MOVE Physical-Frame Recycling (exact frame conservation:

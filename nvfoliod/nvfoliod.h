@@ -4,8 +4,9 @@
 /*
  * Zero-UFFD transparent predictive swap daemon (Zero-UFFD Predictive Swap Daemon).
  * Observes fentry/do_swap_page via CO-RE eBPF ringbuf for explicitly authorized
- * target PIDs, feeds per-TID HYBRID-H4 prediction, and issues VMA-clamped
- * batched process_madvise(MADV_WILLNEED) prefetching (+ optional PSI-gated demotion).
+ * target tasks (BPF_MAP_TYPE_TASK_STORAGE on thread-group leader), feeds per-TID
+ * HYBRID-H4 prediction, and issues VMA-clamped batched process_madvise(MADV_WILLNEED)
+ * prefetching (+ optional PSI-gated demotion).
  */
 
 #include <stddef.h>
@@ -14,9 +15,15 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define NVFOLIOD_MAX_VMAS            4096u
 #define NVFOLIOD_PF_SETS             512u
 #define NVFOLIOD_PF_WAYS             4u
+#define NVFOLIOD_PF_TID_SETS         128u
+#define NVFOLIOD_PF_TID_WAYS         4u
 #define NVFOLIOD_PF_TTL_SEQS         128u
 #define NVFOLIOD_PF_TTL_NS           5000000000ULL  /* 5 s monotonic idle TTL */
 #define NVFOLIOD_VMA_REFRESH_TTL_NS   1000000000ULL  /* 1 s periodic active-prefetch refresh */
@@ -44,16 +51,25 @@ typedef struct {
     uint64_t vaddr;
     uint64_t issued_ns;
     uint32_t tid;
-    uint32_t seq;
+    uint32_t seq;         /* Per-TID issuance sequence number (from tids table) */
     uint8_t  valid;
     uint8_t  hit;
     uint8_t  is_intra;    /* 1 = demand-miss intra-folio completion (not speculative prefetch) */
 } nvfoliod_pf_slot_t;
 
 typedef struct {
-    nvfoliod_pf_slot_t tab[NVFOLIOD_PF_SETS][NVFOLIOD_PF_WAYS];
+    uint64_t last_seen_ns;
+    uint32_t tid;
     uint32_t seq;
+    uint8_t  valid;
+} nvfoliod_pf_tid_slot_t;
+
+typedef struct {
+    nvfoliod_pf_slot_t tab[NVFOLIOD_PF_SETS][NVFOLIOD_PF_WAYS];
+    nvfoliod_pf_tid_slot_t tids[NVFOLIOD_PF_TID_SETS][NVFOLIOD_PF_TID_WAYS];
+    uint32_t seq;         /* Monotonic global event counter (diagnostics) */
     uint32_t sweep_cursor;
+    uint32_t live_count;  /* Exact count of valid slots in tab[][] for O(1) idle early-out */
 } nvfoliod_pf_tracker_t;
 
 typedef struct {
@@ -97,25 +113,42 @@ typedef struct {
 /* Compute deterministic 64-bit digest over a sorted VMA table (0 iff empty). */
 uint64_t nvfoliod_vma_table_fingerprint(const nvfoliod_vma_table_t *tbl);
 
-/* Parse /proc/<pid>/maps format from fp, retaining ONLY private rw-p anonymous
- * VMAs (dev 00:00, inode 0, empty/[heap]/[anon:*] path; rejects GPU/device/file/stack).
- * Stages into a temporary table and checks ferror(fp): on I/O or OOM failure returns
- * < 0 without mutating *out. Sets out->truncated=1 if > NVFOLIOD_MAX_VMAS eligible VMAs exist. */
+/* Parse /proc/<pid>/maps (or /proc/<pid>/smaps) format from fp, retaining ONLY private
+ * rw-p anonymous VMAs (dev 00:00, inode 0, empty/[heap]/[anon:*] path; rejects GPU/device/
+ * file/stack, and when VmFlags:/Locked: lines are present rejects uffd/mlock/io/pfn/shared/
+ * hugetlb/mixedmap/stack/exec VMAs). Stages into a temporary table and checks ferror(fp):
+ * on I/O or OOM failure returns < 0 without mutating *out. */
 int nvfoliod_parse_maps_fp(FILE *fp, nvfoliod_vma_table_t *out);
 
-/* Atomically refresh *tbl from fp. On error returns < 0 leaving *tbl and cursors intact.
- * When the eligible VMA set changes, resets *vma_cursor and *off_cursor to 0 and sets
- * *out_changed = 1 (when non-NULL). */
+/* Fail-closed /proc/<pid>/smaps parser: identical eligibility checks to nvfoliod_parse_maps_fp,
+ * plus REQUIRES a non-truncated VmFlags: line for every admitted VMA so uffd/mlock/device
+ * mappings can never slip through when VmFlags metadata is missing. */
+int nvfoliod_parse_smaps_fp(FILE *fp, nvfoliod_vma_table_t *out);
+
+/* Atomically refresh *tbl from fp. On error returns < 0 leaving *tbl intact.
+ * Sets *out_changed = 1 (when non-NULL) iff the eligible VMA set changed. */
 int nvfoliod_vma_refresh_from_fp(FILE *fp,
                               nvfoliod_vma_table_t *tbl,
-                              size_t *vma_cursor,
-                              uint64_t *off_cursor,
                               int *out_changed);
 
 void nvfoliod_vma_table_free(nvfoliod_vma_table_t *tbl);
 
 /* Return 1 iff [addr, addr + len) lies strictly inside a single eligible VMA. */
 int nvfoliod_vma_allows_range(const nvfoliod_vma_table_t *tbl, uint64_t addr, size_t len);
+
+/* Runtime-probe whether the running kernel supports PROCMAP_QUERY on an open
+ * /proc/<pid>/maps FD. Returns 1 if supported, 0 if unsupported, or -errno (e.g. -ESRCH). */
+int nvfoliod_procmap_query_probe(int maps_fd);
+
+/* Query /proc/<pid>/maps via Linux 6.11+ PROCMAP_QUERY for the VMA covering [addr, addr + len).
+ * Validates private rw-p anonymous base-page VMA (not exec, not shared, dev 0:0, inode 0,
+ * eligible anon name). Returns 1 (+ *out_vma) if eligible, 0 if unmapped/ineligible,
+ * -ESRCH if target exited, or -ENOTTY/-EINVAL/-EOPNOTSUPP/-ENOSYS if unsupported.
+ * Strictly for prefetch hot path after BPF vm_flags filtering; NEVER use for cold demotion. */
+int nvfoliod_procmap_query_vma(int maps_fd,
+                               uint64_t addr,
+                               size_t len,
+                               nvfoliod_vma_t *out_vma);
 
 /* Sort, filter against eligible VMAs, and coalesce folio addresses into <= max_iovs
  * contiguous extents (capped at max_iov_bytes each). Returns iovec count written. */
@@ -160,21 +193,27 @@ uint64_t nvfoliod_demote_target_share(uint64_t remaining_budget,
 
 typedef int (*nvfoliod_addr_skip_fn)(uint64_t folio_vaddr, void *ctx);
 
-/* Plan coalesced folio-aligned demote iovs across tbl starting at (*vma_cursor, *off_cursor).
- * Never exceeds budget_bytes (strictly queued + folio_size <= budget_bytes). Advances cursors
- * and writes total queued bytes to *out_queued_bytes when non-NULL. */
+/* Plan coalesced single-VMA folio-aligned demote iovs across tbl starting at monotonic
+ * virtual-address cursor *next_vaddr_cursor (wrapping to 0 only after scanning past the
+ * highest VMA end, surviving VMA churn without starvation). Never exceeds budget_bytes
+ * and never coalesces across distinct VMA boundaries. */
 size_t nvfoliod_plan_demote_iovs(const nvfoliod_vma_table_t *tbl,
                               size_t folio_size,
                               uint64_t budget_bytes,
-                              size_t *vma_cursor,
-                              uint64_t *off_cursor,
+                              uint64_t *next_vaddr_cursor,
                               nvfoliod_addr_skip_fn should_skip,
                               void *skip_ctx,
                               struct iovec *out_iovs,
                               size_t max_iovs,
                               uint64_t *out_queued_bytes);
 
-/* Recent-prefetch tracker with dual sequence + monotonic timestamp TTL and strict
+/* Advance thread tid's per-TID prefetch sequence counter (preventing N active threads
+ * from expiring each other's prefetches) and return the updated per-TID sequence number. */
+uint32_t nvfoliod_pf_tid_advance(nvfoliod_pf_tracker_t *tr,
+                              uint32_t tid,
+                              uint64_t cur_ns);
+
+/* Recent-prefetch tracker with per-TID sequence + monotonic timestamp TTL and strict
  * separation between speculative prefetches and demand-miss intra-folio completions. */
 int nvfoliod_pf_lookup_hit(nvfoliod_pf_tracker_t *tr,
                         uint32_t folio_shift,
@@ -226,5 +265,9 @@ int nvfoliod_resolve_cgroup_psi_path(const char *cgroup_text, char *out_path, si
 
 /* Run daemon loop until SIGINT/SIGTERM or all target PIDs exit. Returns 0 on clean exit. */
 int nvfoliod_run(const nvfoliod_config_t *cfg, nvfoliod_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* NVFOLIO_NVFOLIOD_H */

@@ -1,7 +1,7 @@
 ---- MODULE MemTierNextGen_EnforceAtomic ----
 EXTENDS Naturals, FiniteSets
 
-\* Canonical Next-Generation Formal Protocol Specification for /data/code/infra/memtier (v2)
+\* Canonical Next-Generation Formal Protocol Specification for nvfolio (v2)
 \* Supersedes the 1-page, 0-error v1 MemTierProtocol.tla (1,067 states).
 \*
 \* Models and verifies ALL Wave 1A protocol mechanisms & fixed counterexamples:

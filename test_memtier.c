@@ -200,9 +200,45 @@ static void test_io_engine_roundtrip_and_safety(const char *dir) {
     CHECK(est.reads_submitted == 1 && est.ops_completed == 1 && est.io_errors == 0,
           "bad io_engine stats");
 
+    /* Verify unprivileged sqe->ioprio QoS split (DEMAND/PREFETCH/WRITEBACK) + one-shot reset
+     * + io_engine_wait_cqes_timeout() idle expiration (-ETIME) and immediate completion wake. */
+    io_engine_set_next_prio(eng, IO_PRIO_DEMAND);
+    CHECK(io_engine_submit_read(eng, 1, s_rd, 101) == 0, "submit_read DEMAND failed");
+    CHECK(io_engine_wait_cqes_timeout(eng, 1u, 500000u) >= 0, "wait_cqes_timeout DEMAND failed");
+    CHECK(io_engine_poll_cqe(eng, &tag, &res) == 1 && tag == 101 && res == 65536,
+          "DEMAND CQE mismatch tag=%" PRIu64 " res=%d", tag, res);
+
+    io_engine_set_next_prio(eng, IO_PRIO_PREFETCH);
+    CHECK(io_engine_submit_read(eng, 2, s_rd, 102) == 0, "submit_read PREFETCH failed");
+    CHECK(io_engine_wait_cqes_timeout(eng, 1u, 500000u) >= 0, "wait_cqes_timeout PREFETCH failed");
+    CHECK(io_engine_poll_cqe(eng, &tag, &res) == 1 && tag == 102 && res == 65536,
+          "PREFETCH CQE mismatch tag=%" PRIu64 " res=%d", tag, res);
+
+    io_engine_set_next_prio(eng, IO_PRIO_WRITEBACK);
+    CHECK(io_engine_submit_write(eng, 2, s_rd, 103) == 0, "submit_write WRITEBACK failed");
+    CHECK(io_engine_wait_cqes_timeout(eng, 1u, 500000u) >= 0, "wait_cqes_timeout WRITEBACK failed");
+    CHECK(io_engine_poll_cqe(eng, &tag, &res) == 1 && tag == 103 && res == 65536,
+          "WRITEBACK CQE mismatch tag=%" PRIu64 " res=%d", tag, res);
+
+    /* Next submit without set_next_prio must reset to IO_PRIO_DEFAULT (and invalid prio clamps). */
+    io_engine_set_next_prio(eng, (io_prio_t)99);
+    CHECK(io_engine_submit_read(eng, 3, s_rd, 104) == 0, "submit_read DEFAULT failed");
+    CHECK(io_engine_wait_cqes_timeout(eng, 1u, 500000u) >= 0, "wait_cqes_timeout DEFAULT failed");
+    CHECK(io_engine_poll_cqe(eng, &tag, &res) == 1 && tag == 104 && res == 65536,
+          "DEFAULT CQE mismatch tag=%" PRIu64 " res=%d", tag, res);
+
+    /* Idle timed wait must expire with -ETIME without incrementing io_errors. */
+    CHECK(io_engine_wait_cqes_timeout(eng, 1u, 1000u) == -ETIME,
+          "expected -ETIME on idle wait_cqes_timeout");
+    io_engine_get_stats(eng, &est);
+    CHECK(est.io_errors == 0 && est.prio_demand_ops == 1 && est.prio_prefetch_ops == 1 &&
+          est.prio_writeback_ops == 1,
+          "bad prio stats: err=%" PRIu64 " dem=%" PRIu64 " pref=%" PRIu64 " wb=%" PRIu64,
+          est.io_errors, est.prio_demand_ops, est.prio_prefetch_ops, est.prio_writeback_ops);
+
     io_engine_free_buf(eng, s_rd);
     io_engine_close(eng);
-    printf("  [PASS] test_io_engine_roundtrip_and_safety (+ full-page init & overflow regressions)\n");
+    printf("  [PASS] test_io_engine_roundtrip_and_safety (+ full-page init, ioprio QoS, wait_cqes_timeout & overflow regressions)\n");
 }
 
 static void test_arena_single_thread_integrity(const char *dir, pred_policy_t policy, const char *label) {

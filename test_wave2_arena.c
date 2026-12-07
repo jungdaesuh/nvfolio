@@ -3,6 +3,7 @@
 #include "tier_arena.h"
 #include "test_util.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -15,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(cond, fmt, ...) do { \
@@ -187,12 +189,27 @@ static void test_w2_l15_budget_and_dirty_promote_invariant_50(const char *dir) {
               "#50 INVARIANT VIOLATION: p=%" PRIu64 " expected ver=%" PRIu64, p, exp_ver);
     }
 
+    /* Phase 6: Clean L1.5 promotion cycle (verifies skip-redigest invariant under MEMTIER_DEBUG_INVARIANTS
+     * and proves subsequent modification after clean promotion still writes dirty delta to SSD!). */
+    tier_arena_stats_t st_pre_clean;
+    tier_arena_get_stats(a, &st_pre_clean);
+    for (uint64_t p = 0; p < 192; p++) {
+        CHECK(verify_compressible_page(base + p * wpp, wpp, p, 2), "clean L1.5 promote p=%" PRIu64, p);
+    }
+    /* Modify page 0 AFTER clean L1.5 promotion -> VAES diff against preserved base digest must detect dirty! */
+    fill_compressible_page(base, wpp, 0, 3);
+    CHECK(tier_arena_evict_all(a) == 0, "post-clean-L1.5 evict_all failed");
+    CHECK(verify_compressible_page(base, wpp, 0, 3), "clean L1.5 promoted page write lost after evict!");
+    CHECK(verify_compressible_page(base + wpp, wpp, 1, 2), "clean L1.5 sibling corrupted!");
+
     tier_arena_stats_t st;
     tier_arena_get_stats(a, &st);
     uint64_t used_bytes = st.peak_resident_pages * ps + st.l15_dram_bytes;
     CHECK(st.io_errors == 0, "l15 io_errors=%" PRIu64, st.io_errors);
     CHECK(used_bytes <= bud * ps, "DRAM budget exceeded: used=%" PRIu64 " > cap=%" PRIu64, used_bytes, bud * ps);
-    CHECK(st.l15_puts > 0 && st.l15_hits > 0, "l15 unused: puts=%" PRIu64 " hits=%" PRIu64, st.l15_puts, st.l15_hits);
+    CHECK(st.l15_puts > 0 && st.l15_hits > st_pre_clean.l15_hits,
+          "l15 unused: puts=%" PRIu64 " hits=%" PRIu64 " pre_clean=%" PRIu64,
+          st.l15_puts, st.l15_hits, st_pre_clean.l15_hits);
     printf("  [PASS] test_w2_l15_budget_and_dirty_promote_invariant_50: puts=%" PRIu64 " hits=%" PRIu64
            " total_dram=%.2f/%.2f MiB\n",
            st.l15_puts, st.l15_hits, (double)used_bytes / (1024.0 * 1024.0),
@@ -727,7 +744,7 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     snprintf(path, sizeof(path), "%s/test_w2_f1_hole_evict.bin", dir);
     unlink(path);
     const size_t ps = 65536;
-    const uint64_t np = 128; /* 4 x 2 MiB stripes (32 pages/stripe): Shard 0={0..31,64..95}, Shard 1={32..63,96..127} */
+    const uint64_t np = 128; /* Contiguous shards: Shard 0=[0..63], Shard 1=[64..127] */
     const uint64_t bud = 32; /* Symmetric 16 pages/shard -> proactive target=12/shard (24 resident before punch!) */
     const uint64_t seed = 0xF100CAFEULL;
 
@@ -751,9 +768,9 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     size_t wpp = ps / sizeof(uint64_t);
     size_t wp4k = 4096u / sizeof(uint64_t);
 
-    /* Fill BOTH shards' L1 budgets (Shard 0: 0..11, Shard 1: 32..43) with distinct per-4K dirty patterns. */
+    /* Fill BOTH shards' L1 budgets (Shard 0: 0..11, Shard 1: 64..75) with distinct per-4K dirty patterns. */
     for (uint64_t s = 0; s < 2; s++) {
-        uint64_t base_p = s * 32u;
+        uint64_t base_p = s * 64u;
         for (uint64_t p = base_p; p < base_p + 12u; p++) {
             uint64_t *pg = base + p * wpp;
             for (size_t sp = 0; sp < 16; sp++) {
@@ -769,9 +786,9 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
           "F1 setup must keep all 24 pages resident before punch (peak=%" PRIu64 " ec=%" PRIu64 " ed=%" PRIu64 ")",
           st.peak_resident_pages, st.evictions_clean, st.evictions_dirty);
 
-    /* Punch WHOLE folios on 0..3 & 32..35, and TWO partial 4K holes (sp=2, sp=12) on 4..7 & 36..39! */
+    /* Punch WHOLE folios on 0..3 & 64..67, and TWO partial 4K holes (sp=2, sp=12) on 4..7 & 68..71! */
     for (uint64_t s = 0; s < 2; s++) {
-        uint64_t base_p = s * 32u;
+        uint64_t base_p = s * 64u;
         for (uint64_t p = base_p; p < base_p + 4u; p++) {
             CHECK(madvise((uint8_t *)base + p * ps, ps, MADV_DONTNEED) == 0, "whole hole p=%" PRIu64, p);
         }
@@ -783,7 +800,7 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     }
     /* Fault & dirty all remaining pages in BOTH shards to force batch+single eviction of all punched folios! */
     for (uint64_t p = 0; p < np; p++) {
-        if (p < 12u || (p >= 32u && p < 44u)) continue;
+        if (p < 12u || (p >= 64u && p < 76u)) continue;
         uint64_t *pg = base + p * wpp;
         for (size_t sp = 0; sp < 16; sp++) {
             uint64_t v = ((p + 1ULL) * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)sp * 0x10001ULL) ^ 0xF1F1ULL;
@@ -805,8 +822,8 @@ static void test_w2_move_hole_punch_eviction_f1(const char *dir) {
     base = (uint64_t *)tier_arena_base(a);
     for (uint64_t p = 0; p < np; p++) {
         uint64_t *pg = base + p * wpp;
-        int is_whole = (p < 4u) || (p >= 32u && p < 36u);
-        int is_partial = (p >= 4u && p < 8u) || (p >= 36u && p < 40u);
+        int is_whole = (p < 4u) || (p >= 64u && p < 68u);
+        int is_partial = (p >= 4u && p < 8u) || (p >= 68u && p < 72u);
         if (is_whole) {
             uint64_t tag = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
             CHECK(pg[0] == tag && pg[wpp - 1] == ~tag,
@@ -1150,11 +1167,838 @@ static void test_w2_move_madv_pageout_and_hole_eviction(const char *dir) {
            mixed_folios, partial_swapped, whole_swapped, p6_swapped, mc0);
 }
 
+static int count_overlapping_vmas(const void *base, size_t total_bytes) {
+    FILE *fp = fopen("/proc/self/maps", "r");
+    CHECK(fp != NULL, "fopen(/proc/self/maps) failed (errno=%d)", errno);
+    uint64_t target_lo = (uint64_t)(uintptr_t)base;
+    uint64_t target_hi = target_lo + (uint64_t)total_bytes;
+    char line[512];
+    int count = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        uint64_t lo = 0, hi = 0;
+        if (sscanf(line, "%" SCNx64 "-%" SCNx64, &lo, &hi) == 2) {
+            if (lo < target_hi && hi > target_lo) count++;
+        }
+    }
+    fclose(fp);
+    return count;
+}
+
+static double elapsed_ms(const struct timespec *t0, const struct timespec *t1) {
+    return ((double)(t1->tv_sec - t0->tv_sec) * 1e3) + ((double)(t1->tv_nsec - t0->tv_nsec) * 1e-6);
+}
+
+/* Phase 3 Slice 1: Verify AUTO -> K=1 registers 1 VMA with unified dynamic DRAM budget,
+ * and explicit K=4 on 64 MiB registers <= 4 contiguous VMAs (NOT 32+ interleaved stripes!). */
+static void test_w2_contiguous_vma_setup_and_auto_k1(const char *dir) {
+    char path1[512], path4[512], pathu[512];
+    snprintf(path1, sizeof(path1), "%s/test_w2_vma_auto_k1.bin", dir);
+    snprintf(path4, sizeof(path4), "%s/test_w2_vma_k4_64m.bin", dir);
+    snprintf(pathu, sizeof(pathu), "%s/test_w2_vma_k4_103.bin", dir);
+    const size_t ps = 65536;
+    const uint64_t np64m = 1024; /* 64 MiB (would have been 32 interleaved 2 MiB stripes!) */
+    const uint64_t bud = 128;
+    size_t wpp = ps / sizeof(uint64_t);
+
+    /* 1. AUTO (num_shards == 0) -> K=1, 1 VMA, unified dynamic DRAM budget. */
+    tier_arena_config_t cfg1 = {
+        .backing_path = path1, .num_pages = np64m, .page_size = ps, .dram_budget_pages = bud,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+        .unlink_on_close = 1, .engine_mode = TIER_ENGINE_MOVE, .num_shards = 0,
+    };
+    struct timespec t0, t1;
+    tier_arena_t *a1 = NULL;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(tier_arena_create(&cfg1, &a1) == 0 && a1 != NULL, "VMA AUTO K=1 create failed");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms_k1 = elapsed_ms(&t0, &t1);
+    int vmas_k1 = count_overlapping_vmas(tier_arena_base(a1), tier_arena_total_bytes(a1));
+    tier_arena_stats_t st1;
+    tier_arena_get_stats(a1, &st1);
+    CHECK(st1.active_shards == 1u, "AUTO num_shards==0 expected active_shards=1, got %u", st1.active_shards);
+    CHECK(vmas_k1 == 1, "AUTO K=1 expected exactly 1 VMA, got %d", vmas_k1);
+
+    /* Touch 112 contiguous pages at the start (proves full unified dynamic DRAM budget, not 1/4 slice!). */
+    uint64_t *b1 = (uint64_t *)tier_arena_base(a1);
+    for (uint64_t p = 0; p < 112; p++) b1[p * wpp] = 0xAA000000ULL ^ p;
+    tier_arena_get_stats(a1, &st1);
+    CHECK(st1.evictions_clean == 0 && st1.evictions_dirty == 0 && st1.peak_resident_pages == 112u,
+          "AUTO K=1 unified DRAM budget failed: peak=%" PRIu64 " ec=%" PRIu64 " ed=%" PRIu64,
+          st1.peak_resident_pages, st1.evictions_clean, st1.evictions_dirty);
+    CHECK(tier_arena_destroy_checked(a1) == 0, "VMA AUTO K=1 destroy failed");
+
+    /* 2. Explicit K=4 on 64 MiB -> <= 4 contiguous VMAs (NOT 32 interleaved stripes!). */
+    tier_arena_config_t cfg4 = cfg1;
+    cfg4.backing_path = path4;
+    cfg4.num_shards = 4;
+    tier_arena_t *a4 = NULL;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(tier_arena_create(&cfg4, &a4) == 0 && a4 != NULL, "VMA K=4 64MiB create failed");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms_k4 = elapsed_ms(&t0, &t1);
+    int vmas_k4 = count_overlapping_vmas(tier_arena_base(a4), tier_arena_total_bytes(a4));
+    tier_arena_stats_t st4;
+    tier_arena_get_stats(a4, &st4);
+    CHECK(st4.active_shards == 4u, "explicit K=4 expected active_shards=4, got %u", st4.active_shards);
+    CHECK(vmas_k4 >= 1 && vmas_k4 <= 4,
+          "K=4 64 MiB expected <= 4 contiguous VMAs (not 32+ stripes!), got %d", vmas_k4);
+
+    /* Verify reads & writes across all 4 contiguous shard boundaries [0..255],[256..511],[512..767],[768..1023]. */
+    uint64_t *b4 = (uint64_t *)tier_arena_base(a4);
+    const uint64_t bndry[8] = {0, 255, 256, 511, 512, 767, 768, 1023};
+    for (int i = 0; i < 8; i++) b4[bndry[i] * wpp] = 0xBB000000ULL ^ bndry[i];
+    CHECK(tier_arena_evict_all(a4) == 0, "VMA K=4 evict_all failed");
+    for (int i = 0; i < 8; i++) {
+        CHECK(b4[bndry[i] * wpp] == (0xBB000000ULL ^ bndry[i]),
+              "VMA K=4 boundary verify failed p=%" PRIu64, bndry[i]);
+    }
+    tier_arena_get_stats(a4, &st4);
+    CHECK(st4.io_errors == 0, "VMA K=4 io_errors=%" PRIu64, st4.io_errors);
+    CHECK(tier_arena_destroy_checked(a4) == 0, "VMA K=4 destroy failed");
+
+    /* 3. Uneven remainder partition (103 pages / K=4 -> 26+26+26+25) at 100% DRAM. */
+    tier_arena_config_t cfgu = cfg4;
+    cfgu.backing_path = pathu;
+    cfgu.num_pages = 103;
+    cfgu.dram_budget_pages = 103;
+    tier_arena_t *au = NULL;
+    CHECK(tier_arena_create(&cfgu, &au) == 0 && au != NULL, "VMA K=4 uneven 103 create failed");
+    int vmas_u = count_overlapping_vmas(tier_arena_base(au), tier_arena_total_bytes(au));
+    uint64_t *bu = (uint64_t *)tier_arena_base(au);
+    for (uint64_t p = 0; p < 103; p++) bu[p * wpp] = 0xCC000000ULL ^ p;
+    tier_arena_stats_t stu;
+    tier_arena_get_stats(au, &stu);
+    CHECK(stu.active_shards == 4u && vmas_u >= 1 && vmas_u <= 4 &&
+          stu.peak_resident_pages == 103u && stu.evictions_clean == 0 && stu.evictions_dirty == 0 &&
+          stu.io_errors == 0,
+          "uneven 103/K=4 failed: sh=%u vmas=%d peak=%" PRIu64 " ec=%" PRIu64 " ed=%" PRIu64,
+          stu.active_shards, vmas_u, stu.peak_resident_pages, stu.evictions_clean, stu.evictions_dirty);
+    CHECK(tier_arena_destroy_checked(au) == 0, "VMA K=4 uneven destroy failed");
+
+    printf("  [PASS] test_w2_contiguous_vma_setup_and_auto_k1: AUTO->K=1 (vmas=%d, %.2f ms), K=4/64MiB (vmas=%d<=4, %.2f ms), uneven103/K=4 (vmas=%d<=4)\n",
+           vmas_k1, ms_k1, vmas_k4, ms_k4, vmas_u);
+}
+
+/* ============================================================================
+ * Phase 4 Verification Tests (P4.1 Split Batch, P4.2a Hotset, P4.2b Lending)
+ * ============================================================================ */
+
+typedef struct {
+    tier_arena_t *arena;
+    tier_prefetch_batch_t *batch;
+    int rc;
+} p4_destroy_waiter_t;
+
+static void *p4_destroy_waiter_fn(void *arg) {
+    p4_destroy_waiter_t *w = (p4_destroy_waiter_t *)arg;
+    w->rc = tier_arena_wait_batch(w->arena, w->batch, 10000000000ULL);
+    tier_arena_release_batch(w->arena, w->batch);
+    return NULL;
+}
+
+static void test_p4_batch_prefetch_submit_finish_move_and_copy(const char *dir) {
+    const size_t ps = 65536;
+    const size_t wpp = ps / sizeof(uint64_t);
+    const tier_engine_mode_t modes[2] = {TIER_ENGINE_MOVE, TIER_ENGINE_COPY};
+    const char *mnames[2] = {"MOVE", "COPY"};
+
+    for (int mi = 0; mi < 2; mi++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/test_p4_batch_%s.bin", dir, mnames[mi]);
+        const uint64_t np = 128;
+        const uint64_t bud = 64;
+        const uint64_t seed = 0x4100BEEFULL + (uint64_t)mi;
+
+        tier_arena_config_t cfg = {
+            .backing_path = path, .num_pages = np, .page_size = ps, .dram_budget_pages = bud,
+            .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+            .init_pattern_seed = seed, .materialize_pattern = 1, .unlink_on_close = 1,
+            .engine_mode = modes[mi], .num_shards = (mi == 0) ? 2u : 1u,
+        };
+        tier_arena_t *a = NULL;
+        CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "P4.1 create %s failed", mnames[mi]);
+        uint64_t *base = (uint64_t *)tier_arena_base(a);
+
+        /* 1. Validation & edge guards (must reject before issuing any I/O). */
+        tier_prefetch_batch_t *b = (tier_prefetch_batch_t *)(uintptr_t)0xdeadbeefULL;
+        uint64_t bad_oob[3] = {1, 5, np};
+        CHECK(tier_arena_prefetch_batch(NULL, bad_oob, 1, &b) == -EINVAL && b == NULL, "NULL arena accepted");
+        CHECK(tier_arena_prefetch_batch(a, NULL, 1, &b) == -EINVAL && b == NULL, "NULL indices accepted");
+        CHECK(tier_arena_prefetch_batch(a, bad_oob, 3, &b) == -EINVAL && b == NULL, "OOB page accepted");
+        CHECK(tier_arena_poll_batch(NULL, b) == -EINVAL, "poll NULL arena");
+        CHECK(tier_arena_poll_batch(a, NULL) == -EINVAL, "poll NULL batch");
+        CHECK(tier_arena_wait_batch(NULL, b, 0) == -EINVAL, "wait NULL arena");
+        CHECK(tier_arena_wait_batch(a, NULL, 0) == -EINVAL, "wait NULL batch");
+        tier_arena_release_batch(a, NULL);
+        tier_arena_release_batch(NULL, NULL);
+
+        tier_arena_stats_t st;
+        tier_arena_get_stats(a, &st);
+        CHECK(st.prefetches_issued == 0 && st.ssd_reads == 0,
+              "P4.1 %s: rejected batch mutated I/O state (pf=%" PRIu64 " rd=%" PRIu64 ")",
+              mnames[mi], st.prefetches_issued, st.ssd_reads);
+
+        /* 2. count == 0 (both out_batch == NULL and out_batch != NULL). */
+        CHECK(tier_arena_prefetch_batch(a, NULL, 0, NULL) == 0, "count=0 NULL out_batch failed");
+        CHECK(tier_arena_prefetch_batch(a, NULL, 0, &b) == 0 && b != NULL, "count=0 handle failed");
+        CHECK(tier_arena_poll_batch(a, b) == 1, "count=0 poll != 1");
+        CHECK(tier_arena_wait_batch(a, b, 0) == 0, "count=0 wait(0) != 0");
+        CHECK(tier_arena_wait_batch(a, b, UINT64_MAX) == 0, "count=0 wait(inf) != 0");
+        tier_arena_release_batch(a, b);
+
+        /* 3. Non-contiguous 32-page batch with duplicates -> wait -> 0 demand faults & bit-exact! */
+        uint64_t cold32[32], with_dups[48];
+        for (size_t i = 0; i < 32; i++) cold32[i] = (uint64_t)(i * 3u + 1u); /* spans 1..94 */
+        for (size_t i = 0; i < 32; i++) with_dups[i] = cold32[31u - i];      /* reversed order */
+        for (size_t i = 0; i < 16; i++) with_dups[32u + i] = cold32[i * 2u]; /* 16 duplicates */
+
+        tier_arena_reset_stats(a);
+        tier_arena_get_stats(a, &st);
+        uint64_t dem_before = st.demand_missing_faults;
+
+        b = NULL;
+        CHECK(tier_arena_prefetch_batch(a, with_dups, 48, &b) == 0 && b != NULL,
+              "P4.1 %s submit 32+dups failed", mnames[mi]);
+        /* Exercise non-blocking poll(timeout=0) while running or done. */
+        int w0 = tier_arena_wait_batch(a, b, 0);
+        CHECK(w0 == 0 || w0 == -ETIMEDOUT, "P4.1 %s unexpected wait(0) rc=%d", mnames[mi], w0);
+        CHECK(tier_arena_wait_batch(a, b, 5000000000ULL) == 0, "P4.1 %s wait 32 failed", mnames[mi]);
+        CHECK(tier_arena_poll_batch(a, b) == 1, "P4.1 %s poll after wait != 1", mnames[mi]);
+        tier_arena_release_batch(a, b);
+
+        tier_arena_get_stats(a, &st);
+        CHECK(st.prefetches_issued >= 32u && st.io_errors == 0,
+              "P4.1 %s prefetches not active: pf=%" PRIu64 " err=%" PRIu64,
+              mnames[mi], st.prefetches_issued, st.io_errors);
+        for (size_t i = 0; i < 32; i++) {
+            uint64_t p = cold32[i];
+            uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+            CHECK(base[p * wpp] == exp && base[p * wpp + wpp - 1] == ~exp,
+                  "P4.1 %s data mismatch p=%" PRIu64, mnames[mi], p);
+        }
+        tier_arena_get_stats(a, &st);
+        CHECK(st.demand_missing_faults == dem_before && st.io_errors == 0,
+              "P4.1 %s expected 0 new demand faults after batch wait (before=%" PRIu64 " after=%" PRIu64 ")",
+              mnames[mi], dem_before, st.demand_missing_faults);
+
+        /* Re-prefetching already-resident pages completes cleanly with 0 new SSD reads. */
+        uint64_t rd_before = st.ssd_reads;
+        CHECK(tier_arena_prefetch_batch(a, cold32, 32, &b) == 0 && b != NULL, "P4.1 resident batch fail");
+        CHECK(tier_arena_wait_batch(a, b, 5000000000ULL) == 0, "P4.1 resident wait fail");
+        tier_arena_release_batch(a, b);
+        tier_arena_get_stats(a, &st);
+        CHECK(st.ssd_reads == rd_before, "P4.1 %s resident re-prefetch did extra SSD reads", mnames[mi]);
+
+        /* 4. Fire-and-forget (out_batch == NULL) + early release while running (zero UAF/leak). */
+        uint64_t ff[16], early[16];
+        for (size_t i = 0; i < 16; i++) { ff[i] = (uint64_t)(i * 3u + 2u); early[i] = (uint64_t)(i * 3u); }
+        CHECK(tier_arena_prefetch_batch(a, ff, 16, NULL) == 0, "P4.1 fire-and-forget failed");
+        b = NULL;
+        CHECK(tier_arena_prefetch_batch(a, early, 16, &b) == 0 && b != NULL, "P4.1 early-rel submit failed");
+        tier_arena_release_batch(a, b); /* Release immediately while shard worker still owns ref! */
+        CHECK(tier_arena_evict_all(a) == 0, "P4.1 post-ff evict_all failed");
+        CHECK(tier_arena_destroy_checked(a) == 0, "P4.1 %s destroy failed", mnames[mi]);
+
+        /* 5. Large batch > l1_budget (48 unique cold pages with budget=24) terminates cleanly. */
+        tier_arena_config_t cfg_sm = cfg;
+        snprintf(path, sizeof(path), "%s/test_p4_batch_big_%s.bin", dir, mnames[mi]);
+        cfg_sm.backing_path = path;
+        cfg_sm.dram_budget_pages = 24;
+        cfg_sm.num_shards = 1;
+        CHECK(tier_arena_create(&cfg_sm, &a) == 0 && a != NULL, "P4.1 big-batch create %s failed", mnames[mi]);
+        uint64_t big48[48];
+        for (size_t i = 0; i < 48; i++) big48[i] = (uint64_t)(i * 2u + 1u);
+        b = NULL;
+        CHECK(tier_arena_prefetch_batch(a, big48, 48, &b) == 0 && b != NULL, "P4.1 big48 submit failed");
+        CHECK(tier_arena_wait_batch(a, b, 10000000000ULL) == 0, "P4.1 %s big48 (>budget) failed", mnames[mi]);
+        tier_arena_release_batch(a, b);
+        tier_arena_get_stats(a, &st);
+        CHECK(st.io_errors == 0 && st.peak_resident_pages <= 24u,
+              "P4.1 %s big48 bad stats err=%" PRIu64 " peak=%" PRIu64, mnames[mi], st.io_errors, st.peak_resident_pages);
+        CHECK(tier_arena_destroy_checked(a) == 0, "P4.1 big48 destroy failed");
+
+        /* 6. Concurrent tier_arena_destroy() while batch is pending -> wakes cleanly (-ECANCELED or 0), zero UAF! */
+        tier_arena_config_t cfg_d = cfg;
+        snprintf(path, sizeof(path), "%s/test_p4_batch_destroy_%s.bin", dir, mnames[mi]);
+        cfg_d.backing_path = path;
+        cfg_d.num_pages = 256;
+        cfg_d.dram_budget_pages = 64;
+        cfg_d.num_shards = (mi == 0) ? 2u : 1u;
+        CHECK(tier_arena_create(&cfg_d, &a) == 0 && a != NULL, "P4.1 destroy-race create %s failed", mnames[mi]);
+        uint64_t pend[128];
+        for (size_t i = 0; i < 128; i++) pend[i] = (uint64_t)(i * 2u);
+        b = NULL;
+        CHECK(tier_arena_prefetch_batch(a, pend, 128, &b) == 0 && b != NULL, "P4.1 destroy-race submit failed");
+        p4_destroy_waiter_t wctx = {.arena = a, .batch = b, .rc = -999};
+        pthread_t wth;
+        CHECK(pthread_create(&wth, NULL, p4_destroy_waiter_fn, &wctx) == 0, "P4.1 waiter pthread_create");
+        tier_arena_destroy(a);
+        pthread_join(wth, NULL);
+        CHECK(wctx.rc == -ECANCELED || wctx.rc == 0,
+              "P4.1 %s destroy-race unexpected waiter rc=%d (expected -ECANCELED or 0)", mnames[mi], wctx.rc);
+    }
+    printf("  [PASS] test_p4_batch_prefetch_submit_finish_move_and_copy (MOVE & COPY: 32 cold->0 demand faults, >budget 48/24, ff/early-rel, concurrent destroy)\n");
+}
+
+static int dir_has_tmp_file(const char *dir, const char *prefix) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    size_t plen = strlen(prefix);
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, prefix, plen) == 0 && strstr(ent->d_name, ".tmp.") != NULL) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static void test_p4_hotset_save_warm_and_corruption_guards(const char *dir) {
+    char bin_path[512], hot_path[512], bad_path[512], sym_path[512], miss_path[512];
+    snprintf(bin_path, sizeof(bin_path), "%s/test_p4_hotset.bin", dir);
+    snprintf(hot_path, sizeof(hot_path), "%s/test_p4_hotset.hot", dir);
+    snprintf(bad_path, sizeof(bad_path), "%s/test_p4_hotset_bad.hot", dir);
+    snprintf(sym_path, sizeof(sym_path), "%s/test_p4_hotset_sym.hot", dir);
+    snprintf(miss_path, sizeof(miss_path), "%s/test_p4_hotset_missing.hot", dir);
+    unlink(bin_path); unlink(hot_path); unlink(bad_path); unlink(sym_path); unlink(miss_path);
+
+    const size_t ps = 65536;
+    const uint64_t np = 128;
+    const uint64_t bud = 32;
+    const size_t wpp = ps / sizeof(uint64_t);
+
+    /* Known 24-page skewed hot set (non-contiguous across arena). */
+    uint64_t hot24[24];
+    for (size_t i = 0; i < 24; i++) hot24[i] = (uint64_t)((i * 5u + 3u) % np);
+
+    tier_arena_config_t cfg = {
+        .backing_path = bin_path, .num_pages = np, .page_size = ps, .dram_budget_pages = bud,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+        .unlink_on_close = 0, .engine_mode = TIER_ENGINE_MOVE, .num_shards = 1,
+    };
+    tier_arena_t *a = NULL;
+    CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "P4.2a create failed");
+    uint64_t *base = (uint64_t *)tier_arena_base(a);
+    for (uint64_t p = 0; p < np; p++) fill_compressible_page(base + p * wpp, wpp, p, 42 + p);
+    CHECK(tier_arena_evict_all(a) == 0, "P4.2a init evict_all failed");
+
+    /* Touch ONLY the 24 hot pages so exactly those 24 are resident. */
+    for (size_t i = 0; i < 24; i++) {
+        uint64_t p = hot24[i];
+        CHECK(verify_compressible_page(base + p * wpp, wpp, p, 42 + p), "P4.2a hot read fail p=%" PRIu64, p);
+    }
+    CHECK(tier_arena_save_hotset(a, hot_path) == 0, "P4.2a save_hotset failed");
+    CHECK(!dir_has_tmp_file(dir, "test_p4_hotset.hot"), "P4.2a temp file left after save_hotset!");
+    CHECK(tier_arena_destroy_checked(a) == 0, "P4.2a first destroy failed");
+
+    /* Reopen persistent arena cold, warm from hotset, and assert 0 demand faults & bit-exact data! */
+    tier_arena_t *a2 = NULL;
+    CHECK(tier_arena_create(&cfg, &a2) == 0 && a2 != NULL, "P4.2a reopen failed");
+    tier_arena_reset_stats(a2);
+    size_t warmed = 0;
+    CHECK(tier_arena_warm_from_hotset(a2, hot_path, &warmed) == 0 && warmed == 24u,
+          "P4.2a warm_from_hotset failed: warmed=%zu (expected 24)", warmed);
+
+    tier_arena_stats_t st_pre, st_post;
+    tier_arena_get_stats(a2, &st_pre);
+    CHECK(st_pre.demand_missing_faults == 0 && st_pre.current_resident_pages == 24u && st_pre.io_errors == 0,
+          "P4.2a pre-touch stats bad: dem=%" PRIu64 " res=%" PRIu64 " err=%" PRIu64,
+          st_pre.demand_missing_faults, st_pre.current_resident_pages, st_pre.io_errors);
+
+    base = (uint64_t *)tier_arena_base(a2);
+    for (size_t i = 0; i < 24; i++) {
+        uint64_t p = hot24[i];
+        CHECK(verify_compressible_page(base + p * wpp, wpp, p, 42 + p),
+              "P4.2a warmed page mismatch p=%" PRIu64, p);
+    }
+    tier_arena_get_stats(a2, &st_post);
+    CHECK(st_post.demand_missing_faults == 0 && st_post.io_errors == 0,
+          "P4.2a REGRESSION: expected 0 demand faults after warm_from_hotset, got %" PRIu64,
+          st_post.demand_missing_faults);
+
+    /* Validate warm_pages guards & clamping (> dram_budget). */
+    uint64_t oob = np;
+    CHECK(tier_arena_warm_pages(NULL, hot24, 1) == -EINVAL, "warm_pages NULL arena");
+    CHECK(tier_arena_warm_pages(a2, NULL, 1) == -EINVAL, "warm_pages NULL indices");
+    CHECK(tier_arena_warm_pages(a2, &oob, 1) == -EINVAL, "warm_pages OOB page");
+    CHECK(tier_arena_warm_pages(a2, NULL, 0) == 0, "warm_pages count=0");
+    uint64_t many48[48];
+    for (size_t i = 0; i < 48; i++) many48[i] = (uint64_t)i;
+    CHECK(tier_arena_warm_pages(a2, many48, 48) == 0, "warm_pages >budget clamp failed");
+    CHECK(tier_arena_evict_all(a2) == 0, "P4.2a pre-corrupt evict_all failed");
+
+    /* Hostile corruption, geometry mismatch & symlink security tests (must NOT mutate arena!). */
+    FILE *fp = fopen(hot_path, "rb");
+    CHECK(fp != NULL, "read hot_path");
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    CHECK(fsz == (long)(40 + 24 * 8), "unexpected hotset size %ld", fsz);
+    uint8_t *raw = malloc((size_t)fsz);
+    CHECK(raw && fread(raw, 1, (size_t)fsz, fp) == (size_t)fsz, "fread hot_path");
+    fclose(fp);
+
+    /* 1. Missing file -> -ENOENT */
+    warmed = 999;
+    CHECK(tier_arena_warm_from_hotset(a2, miss_path, &warmed) == -ENOENT && warmed == 0, "missing file");
+
+    /* 2. Truncated header (20 bytes) & truncated payload (fsz - 4) -> -EBADMSG */
+    fp = fopen(bad_path, "wb"); CHECK(fp && fwrite(raw, 1, 20, fp) == 20, "write trunc hdr"); fclose(fp);
+    CHECK(tier_arena_warm_from_hotset(a2, bad_path, &warmed) == -EBADMSG && warmed == 0, "trunc hdr accepted");
+    fp = fopen(bad_path, "wb"); CHECK(fp && fwrite(raw, 1, (size_t)fsz - 4, fp) == (size_t)fsz - 4, "write trunc pay"); fclose(fp);
+    CHECK(tier_arena_warm_from_hotset(a2, bad_path, &warmed) == -EBADMSG && warmed == 0, "trunc pay accepted");
+
+    /* 3. Flipped payload byte (CRC32 failure) -> -EBADMSG */
+    raw[fsz - 1] ^= 0x80u;
+    fp = fopen(bad_path, "wb"); CHECK(fp && fwrite(raw, 1, (size_t)fsz, fp) == (size_t)fsz, "write flip"); fclose(fp);
+    CHECK(tier_arena_warm_from_hotset(a2, bad_path, &warmed) == -EBADMSG && warmed == 0, "CRC flip accepted");
+    raw[fsz - 1] ^= 0x80u;
+
+    /* 4. Extra trailing byte -> -EBADMSG */
+    fp = fopen(bad_path, "wb");
+    CHECK(fp && fwrite(raw, 1, (size_t)fsz, fp) == (size_t)fsz && fputc(0, fp) != EOF, "write trailing");
+    fclose(fp);
+    CHECK(tier_arena_warm_from_hotset(a2, bad_path, &warmed) == -EBADMSG && warmed == 0, "trailing byte accepted");
+
+    /* 5. Symlink target -> -ELOOP for BOTH warm_from_hotset and save_hotset (symlink preserved)! */
+    CHECK(symlink(hot_path, sym_path) == 0, "create hotset symlink");
+    CHECK(tier_arena_warm_from_hotset(a2, sym_path, &warmed) == -ELOOP && warmed == 0, "warm symlink accepted");
+    CHECK(tier_arena_save_hotset(a2, sym_path) == -ELOOP, "save symlink accepted");
+    struct stat lsb;
+    CHECK(lstat(sym_path, &lsb) == 0 && S_ISLNK(lsb.st_mode), "save_hotset clobbered symlink!");
+
+    /* Confirm arena stayed completely unmutated across all hostile probes. */
+    tier_arena_get_stats(a2, &st_post);
+    CHECK(st_post.current_resident_pages == 0 && st_post.io_errors == 0,
+          "hostile hotset probes mutated arena: res=%" PRIu64 " err=%" PRIu64,
+          st_post.current_resident_pages, st_post.io_errors);
+    CHECK(tier_arena_destroy_checked(a2) == 0, "P4.2a a2 destroy failed");
+
+    /* 6. Mismatched total_pages AND mismatched page_size -> -EBADMSG! */
+    char bin_m1[512], bin_m2[512];
+    snprintf(bin_m1, sizeof(bin_m1), "%s/test_p4_hot_mis_np.bin", dir);
+    snprintf(bin_m2, sizeof(bin_m2), "%s/test_p4_hot_mis_ps.bin", dir);
+    tier_arena_config_t cfg_m = cfg;
+    cfg_m.backing_path = bin_m1; cfg_m.num_pages = 64; cfg_m.dram_budget_pages = 32; cfg_m.unlink_on_close = 1;
+    tier_arena_t *am = NULL;
+    CHECK(tier_arena_create(&cfg_m, &am) == 0 && am != NULL, "mis_np create");
+    CHECK(tier_arena_warm_from_hotset(am, hot_path, &warmed) == -EBADMSG && warmed == 0, "mismatched total_pages accepted");
+    CHECK(tier_arena_destroy_checked(am) == 0, "mis_np destroy");
+
+    cfg_m.backing_path = bin_m2; cfg_m.num_pages = np; cfg_m.page_size = 32768; cfg_m.dram_budget_pages = 32;
+    CHECK(tier_arena_create(&cfg_m, &am) == 0 && am != NULL, "mis_ps create");
+    CHECK(tier_arena_warm_from_hotset(am, hot_path, &warmed) == -EBADMSG && warmed == 0, "mismatched page_size accepted");
+    CHECK(tier_arena_destroy_checked(am) == 0, "mis_ps destroy");
+
+    free(raw);
+    CHECK(!dir_has_tmp_file(dir, "test_p4_hotset"), "P4.2a leftover temp files!");
+    CHECK(unlink(bin_path) == 0 && unlink(hot_path) == 0 && unlink(bad_path) == 0 && unlink(sym_path) == 0,
+          "P4.2a cleanup failed");
+    printf("  [PASS] test_p4_hotset_save_warm_and_corruption_guards (24/24 warmed -> 0 demand faults; trunc/CRC/geom/symlink/missing all rejected cleanly)\n");
+}
+
+static void test_p4_multishard_dynamic_budget_lending(const char *dir) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/test_p4_lending_k4.bin", dir);
+    const size_t ps = 65536;
+    const uint64_t np = 256;  /* 16 MiB across K=4 -> 64 pages/shard ([0..63],[64..127],[128..191],[192..255]) */
+    const uint64_t bud = 64;  /* 25% DRAM = 64 pages total (16/shard base, floor 4/shard) */
+    const size_t wpp = ps / sizeof(uint64_t);
+    const uint64_t seed = 0x42B0C0DEULL;
+
+    tier_arena_config_t cfg = {
+        .backing_path = path, .num_pages = np, .page_size = ps, .dram_budget_pages = bud,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+        .init_pattern_seed = seed, .materialize_pattern = 1, .unlink_on_close = 1,
+        .engine_mode = TIER_ENGINE_MOVE, .num_shards = 4,
+    };
+    tier_arena_t *a = NULL;
+    CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "P4.2b create K=4 failed");
+    uint64_t *base = (uint64_t *)tier_arena_base(a);
+
+    /* Phase A: 32 hot pages concentrated in Shard 0 [0..31]; Shards 1..3 completely idle.
+     * Static partition (16/shard) suffers 100% miss rate = 32 misses/pass = 128 misses over 4 passes. */
+    for (int pass = 0; pass < 10; pass++) {
+        for (uint64_t p = 0; p < 32; p++) {
+            uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+            CHECK(base[p * wpp] == exp && base[p * wpp + wpp - 1] == ~exp, "P4.2b S0 warm verify p=%" PRIu64, p);
+        }
+        usleep(3000); /* Allow >= 2 ms rebalance window to trigger */
+    }
+    tier_arena_stats_t st_warm0;
+    tier_arena_get_stats(a, &st_warm0);
+    CHECK(st_warm0.peak_resident_pages <= bud && st_warm0.rebalance_transfers > 0 && st_warm0.io_errors == 0,
+          "P4.2b S0 warm bad stats: peak=%" PRIu64 "/%" PRIu64 " xfer=%" PRIu64 " err=%" PRIu64,
+          st_warm0.peak_resident_pages, bud, st_warm0.rebalance_transfers, st_warm0.io_errors);
+
+    tier_arena_reset_stats(a);
+    const uint64_t static_4pass_misses = 4u * 32u; /* 128 misses under static 16-page partition */
+    for (int pass = 0; pass < 4; pass++) {
+        for (uint64_t p = 0; p < 32; p++) {
+            uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+            CHECK(base[p * wpp] == exp, "P4.2b S0 steady verify p=%" PRIu64, p);
+        }
+    }
+    tier_arena_stats_t st_s0;
+    tier_arena_get_stats(a, &st_s0);
+    CHECK(st_s0.peak_resident_pages <= bud && st_s0.io_errors == 0,
+          "P4.2b S0 steady breach: peak=%" PRIu64 "/%" PRIu64 " err=%" PRIu64,
+          st_s0.peak_resident_pages, bud, st_s0.io_errors);
+    CHECK(st_s0.demand_missing_faults < static_4pass_misses / 4u,
+          "P4.2b S0 miss reduction insufficient: got %" PRIu64 " misses vs static %" PRIu64 " (need <25%%)",
+          st_s0.demand_missing_faults, static_4pass_misses);
+
+    /* Phase B: Shift 32-page hot set completely to Shard 2 [128..159] (Shard 0 now idle!). */
+    for (int pass = 0; pass < 10; pass++) {
+        for (uint64_t p = 128; p < 160; p++) {
+            uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+            CHECK(base[p * wpp] == exp && base[p * wpp + wpp - 1] == ~exp, "P4.2b S2 warm verify p=%" PRIu64, p);
+        }
+        usleep(3000);
+    }
+    tier_arena_stats_t st_warm2;
+    tier_arena_get_stats(a, &st_warm2);
+    CHECK(st_warm2.peak_resident_pages <= bud && st_warm2.rebalance_transfers > 0 && st_warm2.io_errors == 0,
+          "P4.2b S2 shift bad stats: peak=%" PRIu64 "/%" PRIu64 " xfer=%" PRIu64 " err=%" PRIu64,
+          st_warm2.peak_resident_pages, bud, st_warm2.rebalance_transfers, st_warm2.io_errors);
+
+    tier_arena_reset_stats(a);
+    for (int pass = 0; pass < 4; pass++) {
+        for (uint64_t p = 128; p < 160; p++) {
+            uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+            CHECK(base[p * wpp] == exp, "P4.2b S2 steady verify p=%" PRIu64, p);
+        }
+    }
+    tier_arena_stats_t st_s2;
+    tier_arena_get_stats(a, &st_s2);
+    CHECK(st_s2.peak_resident_pages <= bud && st_s2.io_errors == 0,
+          "P4.2b S2 steady breach: peak=%" PRIu64 "/%" PRIu64 " err=%" PRIu64,
+          st_s2.peak_resident_pages, bud, st_s2.io_errors);
+    CHECK(st_s2.demand_missing_faults < static_4pass_misses / 4u,
+          "P4.2b S2 shift miss reduction insufficient: got %" PRIu64 " misses vs static %" PRIu64 " (need <25%%)",
+          st_s2.demand_missing_faults, static_4pass_misses);
+
+    /* Confirm Shard 0 still serves >= floor (4 pages) cleanly without starvation. */
+    for (uint64_t p = 0; p < 4; p++) {
+        uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+        CHECK(base[p * wpp] == exp, "P4.2b S0 floor check p=%" PRIu64, p);
+    }
+    tier_arena_stats_t st_end;
+    tier_arena_get_stats(a, &st_end);
+    CHECK(st_end.peak_resident_pages <= bud && st_end.io_errors == 0,
+          "P4.2b final stats breach: peak=%" PRIu64 "/%" PRIu64 " err=%" PRIu64,
+          st_end.peak_resident_pages, bud, st_end.io_errors);
+
+    CHECK(tier_arena_destroy_checked(a) == 0, "P4.2b destroy failed");
+    printf("  [PASS] test_p4_multishard_dynamic_budget_lending (K=4 bud=64: S0 steady misses=%" PRIu64
+           "/%" PRIu64 ", S2 shifted misses=%" PRIu64 "/%" PRIu64 ", xfer_s0=%" PRIu64
+           ", xfer_s2=%" PRIu64 ", peak<=%" PRIu64 ")\n",
+           st_s0.demand_missing_faults, static_4pass_misses,
+           st_s2.demand_missing_faults, static_4pass_misses,
+           st_warm0.rebalance_transfers, st_warm2.rebalance_transfers, bud);
+}
+
+#ifdef MEMTIER_DEBUG_INVARIANTS
+extern void tier_arena_debug_close_shard_batches(tier_arena_t *a, uint32_t shard_id);
+extern void tier_arena_debug_set_shutting_down(tier_arena_t *a, int v);
+#endif
+
+static uint64_t read_le64_buf(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
+    return v;
+}
+
+static void test_p4_k4_skewed_warm_and_hotset_roundtrip(const char *dir) {
+    char bin_a[512], bin_b[512], hot_b[512];
+    snprintf(bin_a, sizeof(bin_a), "%s/test_p4_f2a_skew.bin", dir);
+    snprintf(bin_b, sizeof(bin_b), "%s/test_p4_f2b_lending.bin", dir);
+    snprintf(hot_b, sizeof(hot_b), "%s/test_p4_f2b_lending.hot", dir);
+    unlink(bin_a); unlink(bin_b); unlink(hot_b);
+
+    const size_t ps = 65536;
+    const uint64_t np = 256; /* K=4 -> 64 pages/shard: [0..63], [64..127], [128..191], [192..255] */
+    const uint64_t bud = 64; /* 16/shard base, 4/shard floor -> shard 0 max borrowable = 52 */
+    const size_t wpp = ps / sizeof(uint64_t);
+    const uint64_t seed = 0xF2A42B01ULL;
+
+    /* F-2a: K=4 skewed warm_pages (32 pages in shard 0, then 60 pages descending > 52 max borrowable). */
+    tier_arena_config_t cfg_a = {
+        .backing_path = bin_a, .num_pages = np, .page_size = ps, .dram_budget_pages = bud,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+        .init_pattern_seed = seed, .materialize_pattern = 1, .unlink_on_close = 1,
+        .engine_mode = TIER_ENGINE_MOVE, .num_shards = 4,
+    };
+    tier_arena_t *a = NULL;
+    CHECK(tier_arena_create(&cfg_a, &a) == 0 && a != NULL, "F-2a create K=4 failed");
+    uint64_t *base = (uint64_t *)tier_arena_base(a);
+
+    uint64_t s0_32[32];
+    for (size_t i = 0; i < 32; i++) s0_32[i] = (uint64_t)i;
+    tier_arena_reset_stats(a);
+    CHECK(tier_arena_warm_pages(a, s0_32, 32) == 0, "F-2a warm_pages(0..31) failed");
+
+    tier_arena_stats_t st;
+    tier_arena_get_stats(a, &st);
+    CHECK(st.evictions_clean == 0 && st.current_resident_pages == 32u &&
+          st.peak_resident_pages <= bud && st.rebalance_transfers > 0 && st.io_errors == 0,
+          "F-2a 32-page skewed warm failed: ec=%" PRIu64 " res=%" PRIu64 " pk=%" PRIu64
+          " xfer=%" PRIu64 " err=%" PRIu64,
+          st.evictions_clean, st.current_resident_pages, st.peak_resident_pages,
+          st.rebalance_transfers, st.io_errors);
+    for (uint64_t p = 0; p < 32; p++) {
+        uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+        CHECK(base[p * wpp] == exp && base[p * wpp + wpp - 1] == ~exp, "F-2a data mismatch p=%" PRIu64, p);
+    }
+    tier_arena_get_stats(a, &st);
+    CHECK(st.demand_missing_faults == 0 && st.evictions_clean == 0 && st.io_errors == 0,
+          "F-2a 32-page touch suffered demand faults: dem=%" PRIu64 " ec=%" PRIu64,
+          st.demand_missing_faults, st.evictions_clean);
+
+    /* Now warm 60 pages in DESCENDING hot-to-cold order ({59..0}) exceeding shard 0 max borrowable (52).
+     * Hottest 52 pages ({59..8}) MUST stay resident with 0 evictions and 0 demand faults! */
+    CHECK(tier_arena_evict_all(a) == 0, "F-2a evict_all failed");
+    tier_arena_reset_stats(a);
+    uint64_t desc60[60];
+    for (size_t i = 0; i < 60; i++) desc60[i] = (uint64_t)(59u - i);
+    CHECK(tier_arena_warm_pages(a, desc60, 60) == 0, "F-2a warm_pages(desc60) failed");
+
+    tier_arena_get_stats(a, &st);
+    CHECK(st.evictions_clean == 0 && st.current_resident_pages == 52u &&
+          st.peak_resident_pages <= bud && st.io_errors == 0,
+          "F-2a 60->52 cap failed: ec=%" PRIu64 " res=%" PRIu64 " pk=%" PRIu64 " err=%" PRIu64,
+          st.evictions_clean, st.current_resident_pages, st.peak_resident_pages, st.io_errors);
+    for (size_t i = 0; i < 52; i++) {
+        uint64_t p = desc60[i]; /* 59 down to 8 */
+        uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+        CHECK(base[p * wpp] == exp && base[p * wpp + wpp - 1] == ~exp, "F-2a desc52 data p=%" PRIu64, p);
+    }
+    tier_arena_get_stats(a, &st);
+    CHECK(st.demand_missing_faults == 0 && st.evictions_clean == 0 && st.io_errors == 0,
+          "F-2a desc52 touch suffered faults: dem=%" PRIu64 " ec=%" PRIu64,
+          st.demand_missing_faults, st.evictions_clean);
+
+    /* Re-warming desc60 while top 52 are ALREADY resident must NOT let cold tail {7..0} evict {59..8}! */
+    CHECK(tier_arena_warm_pages(a, desc60, 60) == 0, "F-2a re-warm desc60 failed");
+    tier_arena_get_stats(a, &st);
+    CHECK(st.evictions_clean == 0 && st.current_resident_pages == 52u && st.io_errors == 0,
+          "F-2a re-warm evicted resident hot pages: ec=%" PRIu64 " res=%" PRIu64,
+          st.evictions_clean, st.current_resident_pages);
+    for (size_t i = 0; i < 52; i++) {
+        uint64_t p = desc60[i];
+        uint64_t exp = (p ^ seed) * 0x9e3779b97f4a7c15ULL;
+        CHECK(base[p * wpp] == exp, "F-2a re-warm verify p=%" PRIu64, p);
+    }
+    tier_arena_get_stats(a, &st);
+    CHECK(st.demand_missing_faults == 0 && st.io_errors == 0,
+          "F-2a re-warm touch suffered faults: dem=%" PRIu64, st.demand_missing_faults);
+    CHECK(tier_arena_destroy_checked(a) == 0, "F-2a destroy failed");
+
+    /* F-2b: Real P4.2b dynamic lending (>32 pages in shard 0) -> save_hotset -> reopen -> warm_from_hotset! */
+    tier_arena_config_t cfg_b = {
+        .backing_path = bin_b, .num_pages = np, .page_size = ps, .dram_budget_pages = bud,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+        .unlink_on_close = 0, .engine_mode = TIER_ENGINE_MOVE, .num_shards = 4,
+    };
+    tier_arena_t *a1 = NULL;
+    CHECK(tier_arena_create(&cfg_b, &a1) == 0 && a1 != NULL, "F-2b create a1 failed");
+    uint64_t *b1 = (uint64_t *)tier_arena_base(a1);
+    for (uint64_t p = 0; p < np; p++) fill_compressible_page(b1 + p * wpp, wpp, p, 99 + p);
+    CHECK(tier_arena_evict_all(a1) == 0, "F-2b init evict_all failed");
+
+    /* Drive real dynamic lending so shard 0 holds > 32 resident pages (exceeds 2x base 16!). */
+    tier_arena_stats_t st1;
+    for (int pass = 0; pass < 16; pass++) {
+        for (uint64_t p = 0; p < 44; p++) {
+            CHECK(verify_compressible_page(b1 + p * wpp, wpp, p, 99 + p), "F-2b a1 read p=%" PRIu64, p);
+        }
+        usleep(3000);
+        tier_arena_get_stats(a1, &st1);
+        if (st1.current_resident_pages >= 40u && st1.rebalance_transfers > 0) break;
+    }
+    tier_arena_get_stats(a1, &st1);
+    CHECK(st1.current_resident_pages > 32u && st1.rebalance_transfers > 0 &&
+          st1.peak_resident_pages <= bud && st1.io_errors == 0,
+          "F-2b dynamic lending did not exceed 32 pages: res=%" PRIu64 " xfer=%" PRIu64 " pk=%" PRIu64,
+          st1.current_resident_pages, st1.rebalance_transfers, st1.peak_resident_pages);
+    size_t saved_cnt = (size_t)st1.current_resident_pages;
+    CHECK(tier_arena_save_hotset(a1, hot_b) == 0, "F-2b save_hotset failed");
+
+    /* Read saved hotset pages directly from the persisted file to verify exact order & count. */
+    FILE *fp = fopen(hot_b, "rb");
+    CHECK(fp != NULL, "F-2b open hot_b failed");
+    uint8_t hdr[40];
+    CHECK(fread(hdr, 1, sizeof(hdr), fp) == sizeof(hdr), "F-2b read hdr");
+    uint64_t file_cnt = read_le64_buf(hdr + 32);
+    CHECK(file_cnt == (uint64_t)saved_cnt && file_cnt > 32u,
+          "F-2b saved count mismatch: file=%" PRIu64 " live=%zu", file_cnt, saved_cnt);
+    uint64_t *saved_pages = malloc((size_t)file_cnt * sizeof(uint64_t));
+    CHECK(saved_pages != NULL, "F-2b malloc saved_pages");
+    for (size_t i = 0; i < (size_t)file_cnt; i++) {
+        uint8_t buf8[8];
+        CHECK(fread(buf8, 1, 8, fp) == 8, "F-2b read page %zu", i);
+        saved_pages[i] = read_le64_buf(buf8);
+    }
+    fclose(fp);
+    CHECK(tier_arena_destroy_checked(a1) == 0, "F-2b destroy a1 failed");
+
+    /* Reopen fresh K=4 arena (16/shard base initially), warm from hotset -> 0 evictions, 0 demand faults! */
+    tier_arena_t *a2 = NULL;
+    CHECK(tier_arena_create(&cfg_b, &a2) == 0 && a2 != NULL, "F-2b reopen a2 failed");
+    tier_arena_reset_stats(a2);
+    size_t warmed = 0;
+    CHECK(tier_arena_warm_from_hotset(a2, hot_b, &warmed) == 0 && warmed == saved_cnt,
+          "F-2b warm_from_hotset mismatch: warmed=%zu expected=%zu", warmed, saved_cnt);
+
+    tier_arena_stats_t st2;
+    tier_arena_get_stats(a2, &st2);
+    CHECK(st2.evictions_clean == 0 && st2.current_resident_pages >= warmed &&
+          st2.peak_resident_pages <= bud && st2.demand_missing_faults == 0 && st2.io_errors == 0,
+          "F-2b post-warm stats bad: ec=%" PRIu64 " res=%" PRIu64 " warmed=%zu pk=%" PRIu64 " dem=%" PRIu64,
+          st2.evictions_clean, st2.current_resident_pages, warmed, st2.peak_resident_pages, st2.demand_missing_faults);
+
+    uint64_t *b2 = (uint64_t *)tier_arena_base(a2);
+    for (size_t i = 0; i < (size_t)file_cnt; i++) {
+        uint64_t p = saved_pages[i];
+        CHECK(verify_compressible_page(b2 + p * wpp, wpp, p, 99 + p), "F-2b a2 data mismatch p=%" PRIu64, p);
+    }
+    tier_arena_get_stats(a2, &st2);
+    CHECK(st2.demand_missing_faults == 0 && st2.evictions_clean == 0 && st2.io_errors == 0,
+          "F-2b REGRESSION: reading %zu warmed pages suffered %" PRIu64 " demand faults (ec=%" PRIu64 ")",
+          saved_cnt, st2.demand_missing_faults, st2.evictions_clean);
+
+    free(saved_pages);
+    CHECK(tier_arena_destroy_checked(a2) == 0, "F-2b destroy a2 failed");
+    CHECK(unlink(bin_b) == 0 && unlink(hot_b) == 0, "F-2b cleanup failed");
+    printf("  [PASS] test_p4_k4_skewed_warm_and_hotset_roundtrip (F-2a: 32/32 & 52/60 desc -> 0 evict/0 faults; F-2b: P4.2b %zu/%zu round-trip -> 0 evict/0 faults)\n",
+           saved_cnt, saved_cnt);
+}
+
+static void test_p4_hotset_fifo_at_guards_and_cancel(const char *dir) {
+    char bin_path[512], fifo_path[512], sub_abs[512];
+    snprintf(bin_path, sizeof(bin_path), "%s/test_p4_guards.bin", dir);
+    snprintf(fifo_path, sizeof(fifo_path), "%s/test_p4_f6.fifo", dir);
+    snprintf(sub_abs, sizeof(sub_abs), "%s/p4_f7_sub", dir);
+    unlink(bin_path); unlink(fifo_path);
+
+    const size_t ps = 65536;
+    const uint64_t np = 128;
+    const uint64_t bud = 32;
+    const uint64_t seed = 0xF6F7F901ULL;
+
+    tier_arena_config_t cfg = {
+        .backing_path = bin_path, .num_pages = np, .page_size = ps, .dram_budget_pages = bud,
+        .policy = PRED_POLICY_NONE, .max_prefetch_depth = 0, .io_queue_depth = 64,
+        .init_pattern_seed = seed, .materialize_pattern = 1, .unlink_on_close = 1,
+        .engine_mode = TIER_ENGINE_MOVE, .num_shards = 2,
+    };
+    tier_arena_t *a = NULL;
+    CHECK(tier_arena_create(&cfg, &a) == 0 && a != NULL, "F-6/7/9 create failed");
+
+    /* Warm a few pages so saved hotset is non-empty. */
+    uint64_t init4[4] = {0, 1, 64, 65};
+    CHECK(tier_arena_warm_pages(a, init4, 4) == 0, "F-6/7/9 init warm failed");
+
+    /* F-6: FIFO with no writer MUST NOT block and MUST return -EINVAL immediately! */
+    CHECK(mkfifo(fifo_path, 0600) == 0, "F-6 mkfifo failed");
+    size_t warmed = 777;
+    CHECK(tier_arena_warm_from_hotset(a, fifo_path, &warmed) == -EINVAL && warmed == 0,
+          "F-6 FIFO warm_from_hotset expected -EINVAL, warmed=%zu", warmed);
+    CHECK(unlink(fifo_path) == 0, "F-6 unlink fifo failed");
+
+    /* F-7: *at()-anchored relative save, '.', '..', trailing-slash rejection (-EINVAL), and symlink (-ELOOP). */
+    CHECK(tier_arena_save_hotset(a, "") == -EINVAL, "F-7 empty path accepted");
+    CHECK(tier_arena_save_hotset(a, ".") == -EINVAL, "F-7 '.' accepted");
+    CHECK(tier_arena_save_hotset(a, "..") == -EINVAL, "F-7 '..' accepted");
+    CHECK(tier_arena_save_hotset(a, "/") == -EINVAL, "F-7 '/' accepted");
+
+    char bad_trail[600], bad_dot[600], bad_dotdot[600];
+    snprintf(bad_trail, sizeof(bad_trail), "%s/", dir);
+    snprintf(bad_dot, sizeof(bad_dot), "%s/.", dir);
+    snprintf(bad_dotdot, sizeof(bad_dotdot), "%s/..", dir);
+    CHECK(tier_arena_save_hotset(a, bad_trail) == -EINVAL, "F-7 trailing slash accepted");
+    CHECK(tier_arena_save_hotset(a, bad_dot) == -EINVAL, "F-7 '/.' accepted");
+    CHECK(tier_arena_save_hotset(a, bad_dotdot) == -EINVAL, "F-7 '/..' accepted");
+    CHECK(tier_arena_save_hotset(a, dir) == -EISDIR, "F-7 existing dir did not return -EISDIR");
+
+    CHECK(mkdir(sub_abs, 0755) == 0 || errno == EEXIST, "F-7 mkdir subdir failed");
+    int orig_cwd_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(orig_cwd_fd >= 0, "F-7 open orig cwd failed");
+    CHECK(chdir(dir) == 0, "F-7 chdir(dir) failed");
+
+    CHECK(tier_arena_save_hotset(a, "p4_f7_sub/") == -EINVAL, "F-7 rel trailing slash accepted");
+    CHECK(tier_arena_save_hotset(a, "p4_f7_sub/.") == -EINVAL, "F-7 rel '/.' accepted");
+    CHECK(tier_arena_save_hotset(a, "p4_f7_sub/..") == -EINVAL, "F-7 rel '/..' accepted");
+    CHECK(tier_arena_save_hotset(a, "p4_f7_sub/hot.nvf") == 0, "F-7 relative save_hotset failed");
+    CHECK(!dir_has_tmp_file("p4_f7_sub", "hot.nvf"), "F-7 leftover temp file in relative subdir");
+
+    CHECK(symlink("hot.nvf", "p4_f7_sub/sym.nvf") == 0, "F-7 create rel symlink failed");
+    CHECK(tier_arena_save_hotset(a, "p4_f7_sub/sym.nvf") == -ELOOP, "F-7 rel symlink accepted");
+    struct stat lsb;
+    CHECK(lstat("p4_f7_sub/sym.nvf", &lsb) == 0 && S_ISLNK(lsb.st_mode), "F-7 rel symlink clobbered");
+
+    CHECK(tier_arena_evict_all(a) == 0, "F-7 evict_all failed");
+    warmed = 0;
+    CHECK(tier_arena_warm_from_hotset(a, "p4_f7_sub/hot.nvf", &warmed) == 0 && warmed == 4u,
+          "F-7 rel warm_from_hotset failed: warmed=%zu", warmed);
+
+    CHECK(unlink("p4_f7_sub/sym.nvf") == 0 && unlink("p4_f7_sub/hot.nvf") == 0 && rmdir("p4_f7_sub") == 0,
+          "F-7 relative cleanup failed");
+    CHECK(fchdir(orig_cwd_fd) == 0, "F-7 restore cwd failed");
+    close(orig_cwd_fd);
+
+    /* F-9: Fire-and-forget & handle -ECANCELED propagation on closed shard(s) and shutting_down arena. */
+#ifdef MEMTIER_DEBUG_INVARIANTS
+    uint64_t cross4[4] = {2, 3, 66, 67};
+    tier_prefetch_batch_t *b = NULL;
+
+    /* Partial shard close (shard 1 closed, shard 0 open). */
+    tier_arena_debug_close_shard_batches(a, 1u);
+    CHECK(tier_arena_prefetch_batch(a, cross4, 4, NULL) == -ECANCELED,
+          "F-9 fire-and-forget on partial closed shard did not return -ECANCELED");
+    CHECK(tier_arena_prefetch_batch(a, cross4, 4, &b) == 0 && b != NULL,
+          "F-9 handle submit on partial closed shard failed");
+    CHECK(tier_arena_wait_batch(a, b, 5000000000ULL) == -ECANCELED,
+          "F-9 handle wait on partial closed shard expected -ECANCELED");
+    tier_arena_release_batch(a, b);
+
+    /* All shards closed. */
+    tier_arena_debug_close_shard_batches(a, 0u);
+    CHECK(tier_arena_prefetch_batch(a, cross4, 4, NULL) == -ECANCELED,
+          "F-9 fire-and-forget on all-closed shards expected -ECANCELED");
+    b = NULL;
+    CHECK(tier_arena_prefetch_batch(a, cross4, 4, &b) == 0 && b != NULL,
+          "F-9 handle submit on all-closed shards failed");
+    CHECK(tier_arena_poll_batch(a, b) == -ECANCELED && tier_arena_wait_batch(a, b, 0) == -ECANCELED,
+          "F-9 all-closed poll/wait expected -ECANCELED");
+    tier_arena_release_batch(a, b);
+
+    /* Upfront shutting_down flag. */
+    tier_arena_debug_set_shutting_down(a, 1);
+    CHECK(tier_arena_prefetch_batch(a, cross4, 4, NULL) == -ECANCELED,
+          "F-9 fire-and-forget on shutting_down expected -ECANCELED");
+    CHECK(tier_arena_prefetch_batch(a, NULL, 0, NULL) == -ECANCELED,
+          "F-9 count=0 on shutting_down expected -ECANCELED");
+    b = (tier_prefetch_batch_t *)(uintptr_t)0xdeadbeefULL;
+    CHECK(tier_arena_prefetch_batch(a, cross4, 4, &b) == -ECANCELED && b == NULL,
+          "F-9 handle on shutting_down expected -ECANCELED + NULL");
+    CHECK(tier_arena_warm_pages(a, cross4, 4) == -ECANCELED,
+          "F-9 warm_pages on shutting_down expected -ECANCELED");
+#endif
+
+    CHECK(tier_arena_destroy_checked(a) == 0, "F-6/7/9 destroy failed");
+    printf("  [PASS] test_p4_hotset_fifo_at_guards_and_cancel (F-6 FIFO -EINVAL, F-7 *at rel/dot/slash/symlink, F-9 -ECANCELED)\n");
+}
+
 int main(int argc, char **argv) {
     char default_dir[384];
     const char *dir = (argc > 1) ? argv[1] : nvfolio_default_cache_dir(default_dir, sizeof(default_dir));
     mkdir(dir, 0755);
     printf("Running Wave 2 Phase B arena verification suite (dir: %s)...\n", dir);
+    test_w2_contiguous_vma_setup_and_auto_k1(dir);
     test_w2_move_k4_coalescing_and_vaes(dir);
     test_w2_l15_budget_and_dirty_promote_invariant_50(dir);
     test_w2_l15_incompressible_bypass(dir);
@@ -1169,6 +2013,11 @@ int main(int argc, char **argv) {
     test_w2_copy_partial_hole_punch(dir);
     test_w2_copy_madv_pageout_swap_eviction(dir);
     test_w2_move_madv_pageout_and_hole_eviction(dir);
+    test_p4_batch_prefetch_submit_finish_move_and_copy(dir);
+    test_p4_hotset_save_warm_and_corruption_guards(dir);
+    test_p4_multishard_dynamic_budget_lending(dir);
+    test_p4_k4_skewed_warm_and_hotset_roundtrip(dir);
+    test_p4_hotset_fifo_at_guards_and_cancel(dir);
     printf("ALL WAVE 2 PHASE B ARENA TESTS PASSED.\n");
     return 0;
 }

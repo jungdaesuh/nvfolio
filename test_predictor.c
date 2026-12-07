@@ -31,6 +31,12 @@ static double now_ns(void) {
     return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
 }
 
+static double now_cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+}
+
 static int contains_u64(const uint64_t *arr, size_t n, uint64_t val) {
     for (size_t i = 0; i < n; i++) {
         if (arr[i] == val) return 1;
@@ -835,6 +841,288 @@ static void test_m9_dcpt_depth64_and_sentinel_guard(void) {
            max_emitted, dual_branch_at_64);
 }
 
+/* 8d. M11/M12/M13 & BUG-subsys-2/3/4 regressions:
+ *  - IGM-4 & DCPT saturation lock-in recovery on 2-phase and 3-phase shifts
+ *  - Period-7 DCPT sentinel waves & Bingo region-delta sync across sentinel jumps
+ *  - LA57 45-bit & 62-bit IGM-4 transitions (no 40-bit blackout)
+ *  - Mockingjay 60-bit non-aliasing + feedback_tid no phantom last_pg=0 valid */
+static uint64_t test_mix64_mirror(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static void test_m11_m12_m13_subsys_regressions(void) {
+    uint64_t out[16];
+
+    /* 1. M11a (BUG-subsys-2a): IGM-4 ca==7 saturation lock-in recovery (2-phase & 3-phase shift) */
+    {
+        predictor_t *p = predictor_create(PRED_POLICY_HYBRID_H4, 65536, 8, 14);
+        CHECK(p != NULL, "M11a create failed");
+        const uint64_t cyc1[8] = {1000, 4100, 9200, 15300, 22400, 31500, 42600, 55700};
+        const uint64_t cyc2[8] = {1000, 4100, 9200, 15300, 61000, 31500, 42600, 55700};
+        const uint64_t cyc3[8] = {1000, 4100, 9200, 15300, 49000, 31500, 42600, 55700};
+
+        for (int pass = 0; pass < 12; pass++) {
+            for (int i = 0; i < 8; i++) (void)predictor_observe_tid(p, 1, cyc1[i], 0, out, 8);
+        }
+        size_t hits2 = 0, checks2 = 0;
+        for (int pass = 0; pass < 60; pass++) {
+            for (int i = 0; i < 8; i++) {
+                size_t n = predictor_observe_tid(p, 1, cyc2[i], 0, out, 8);
+                if (pass >= 15 && i == 3) {
+                    checks2++;
+                    if (n > 0 && out[0] == 61000) hits2++;
+                }
+            }
+        }
+        CHECK(hits2 == checks2, "M11a IGM-4 2-phase shift locked in: %zu/%zu", hits2, checks2);
+
+        size_t hits3 = 0, checks3 = 0;
+        for (int pass = 0; pass < 60; pass++) {
+            for (int i = 0; i < 8; i++) {
+                size_t n = predictor_observe_tid(p, 1, cyc3[i], 0, out, 8);
+                if (pass >= 15 && i == 3) {
+                    checks3++;
+                    if (n > 0 && out[0] == 49000) hits3++;
+                }
+            }
+        }
+        CHECK(hits3 == checks3, "M11a IGM-4 3-phase shift locked in: %zu/%zu", hits3, checks3);
+        predictor_destroy(p);
+    }
+
+    /* 2. M11b (BUG-subsys-2b): DCPT conf1==15 saturation lock-in recovery */
+    {
+        predictor_t *p = predictor_create(PRED_POLICY_HYBRID_H4, 524288, 8, 14);
+        CHECK(p != NULL, "M11b create failed");
+        const int64_t s1[7] = {3, 5, 11, 2, 19, 7, 13};
+        const int64_t s2[7] = {3, 5, 11, 23, 31, 41, 53};
+        uint64_t cur = 1000;
+        for (int cell = 0; cell < 20; cell++) {
+            for (int k = 0; k < 7; k++) {
+                (void)predictor_observe_tid(p, 1, cur, 0, out, 8);
+                cur += (uint64_t)s1[k];
+            }
+        }
+        cur = 50000;
+        for (int cell = 0; cell < 40; cell++) {
+            for (int k = 0; k < 7; k++) {
+                (void)predictor_observe_tid(p, 2, cur, 0, out, 8);
+                cur += (uint64_t)s2[k];
+            }
+        }
+        cur = 250000;
+        size_t k3_hits = 0, k3_checks = 0;
+        for (int cell = 0; cell < 30; cell++) {
+            for (int k = 0; k < 7; k++) {
+                size_t n = predictor_observe_tid(p, 3, cur, 0, out, 8);
+                uint64_t next_pg = cur + (uint64_t)s2[k];
+                if (cell >= 3 && k == 3) {
+                    k3_checks++;
+                    if (n > 0 && out[0] == next_pg) k3_hits++;
+                }
+                cur = next_pg;
+            }
+        }
+        CHECK(k3_hits == k3_checks, "M11b DCPT phase shift locked in: %zu/%zu", k3_hits, k3_checks);
+        predictor_destroy(p);
+    }
+
+    /* 3. M12 (BUG-subsys-3): Period-7 DCPT stencil across 10 consecutive sentinel waves */
+    {
+        predictor_t *p = predictor_create(PRED_POLICY_HYBRID_H4, 262144, 8, 14);
+        CHECK(p != NULL, "M12 create failed");
+        const int64_t st7[7] = {3, 5, 11, 2, 19, 7, 13};
+        uint64_t cur = 1000;
+        for (int cell = 0; cell < 40; cell++) {
+            for (int k = 0; k < 7; k++) {
+                (void)predictor_observe_tid(p, 1, cur, 0, out, 8);
+                cur += (uint64_t)st7[k];
+            }
+        }
+        uint64_t seq[64];
+        seq[0] = 100000;
+        for (int i = 0; i < 63; i++) seq[i + 1] = seq[i] + (uint64_t)st7[i % 7];
+
+        (void)predictor_observe_tid(p, 2, seq[0], 0, out, 4);
+        (void)predictor_observe_tid(p, 2, seq[1], 0, out, 4);
+        (void)predictor_observe_tid(p, 2, seq[2], 0, out, 4);
+        size_t n = predictor_observe_tid(p, 2, seq[3], 0, out, 4);
+        CHECK(n == 4 && out[0] == seq[4] && out[1] == seq[5] && out[2] == seq[6] && out[3] == seq[7],
+              "M12 Wave 1 mismatch");
+
+        int idx = 7;
+        for (int wave = 2; wave <= 11; wave++) {
+            uint64_t wout[8] = {0};
+            size_t wn = predictor_advance_sentinel_tid(p, 2, seq[idx], seq[idx - 1], 0, wout, 4);
+            CHECK(wn == 4 &&
+                  wout[0] == seq[idx + 1] && wout[1] == seq[idx + 2] &&
+                  wout[2] == seq[idx + 3] && wout[3] == seq[idx + 4],
+                  "M12 Wave %d sentinel desync at idx=%d: got [%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "] "
+                  "expected [%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]",
+                  wave, idx, wout[0], wout[1], wout[2], wout[3],
+                  seq[idx + 1], seq[idx + 2], seq[idx + 3], seq[idx + 4]);
+            idx += 4;
+        }
+        predictor_destroy(p);
+    }
+
+    /* 4. M13 (BUG-arch-6a): LA57 45-bit & 62-bit IGM-4 transitions (zero 40-bit blackout!) */
+    {
+        /* LA57 4 KiB folio space: num_pages = 2^45, graph above 2^44 */
+        const uint64_t LA57_NP = (1ULL << 45);
+        predictor_t *p = predictor_create(PRED_POLICY_HYBRID_H4, LA57_NP, 8, 14);
+        CHECK(p != NULL, "M13 LA57 create failed");
+        const size_t G = 512;
+        uint64_t g[512];
+        uint64_t rng = 0x4545454512345678ULL;
+        uint64_t base_hi = (1ULL << 44) + 0x12345600ULL;
+        for (size_t i = 0; i < G; i++) g[i] = base_hi + (uint64_t)i * 509ULL;
+        for (size_t i = G - 1; i > 0; i--) {
+            size_t j = (size_t)(splitmix64(&rng) % (i + 1));
+            uint64_t t = g[i]; g[i] = g[j]; g[j] = t;
+        }
+        for (size_t i = 0; i < G; i++) (void)predictor_observe_tid(p, 1, g[i], 0, out, 8);
+        size_t hits = 0, checks = 0;
+        for (size_t i = 0; i + 1 < G; i++) {
+            size_t n = predictor_observe_tid(p, 1, g[i], 0, out, 8);
+            if (i >= 8) {
+                checks++;
+                if (contains_u64(out, n, g[i + 1])) hits++;
+            }
+        }
+        double acc45 = 100.0 * (double)hits / (double)checks;
+        CHECK(acc45 >= 95.0, "M13 LA57 45-bit IGM-4 blackout: acc=%.2f%%", acc45);
+        predictor_destroy(p);
+
+        /* Full 62-bit INT64_MAX folio space: graph above 2^60 */
+        predictor_t *p62 = predictor_create(PRED_POLICY_HYBRID_H4, (uint64_t)INT64_MAX, 8, 14);
+        CHECK(p62 != NULL, "M13 62-bit create failed");
+        uint64_t g62[128];
+        uint64_t base62 = (1ULL << 60) + 0x98765400ULL;
+        for (size_t i = 0; i < 128; i++) g62[i] = base62 + (uint64_t)i * 773ULL;
+        for (size_t i = 127; i > 0; i--) {
+            size_t j = (size_t)(splitmix64(&rng) % (i + 1));
+            uint64_t t = g62[i]; g62[i] = g62[j]; g62[j] = t;
+        }
+        for (size_t i = 0; i < 128; i++) (void)predictor_observe_tid(p62, 1, g62[i], 0, out, 8);
+        size_t h62 = 0, c62 = 0;
+        for (size_t i = 0; i + 1 < 128; i++) {
+            size_t n = predictor_observe_tid(p62, 1, g62[i], 0, out, 8);
+            if (i >= 8) {
+                c62++;
+                if (contains_u64(out, n, g62[i + 1])) h62++;
+            }
+        }
+        double acc62 = 100.0 * (double)h62 / (double)c62;
+        CHECK(acc62 >= 95.0, "M13 62-bit IGM-4 failed: acc=%.2f%%", acc62);
+        predictor_destroy(p62);
+    }
+
+    /* 5. BUG-subsys-4: Mockingjay 60-bit non-aliasing + feedback_tid does not fake last_pg=0 */
+    {
+        predictor_t *p = predictor_create(PRED_POLICY_HYBRID_H4, (uint64_t)INT64_MAX, 8, 10);
+        CHECK(p != NULL, "BUG-subsys-4 create failed");
+        uint64_t p_hot = 0, p_cold = 0;
+        for (uint64_t base = 1; base < 200000; base++) {
+            uint32_t s_hot = (uint32_t)(test_mix64_mirror(base + 0x7f4a7c159e3779b9ULL) & 8191ULL);
+            uint64_t cand = base | (3ULL << 60);
+            uint32_t s_cold = (uint32_t)(test_mix64_mirror(cand + 0x7f4a7c159e3779b9ULL) & 8191ULL);
+            if (s_hot == s_cold) {
+                p_hot = base;
+                p_cold = cand;
+                break;
+            }
+        }
+        CHECK(p_hot != 0 && p_cold != 0, "failed to find colliding 60-bit pair");
+        for (int i = 0; i < 60; i++) predictor_note_hit(p, 1, p_hot, 0);
+        int32_t prio_hot = predictor_evict_priority(p, p_hot);
+        int32_t prio_cold = predictor_evict_priority(p, p_cold);
+        CHECK(prio_hot < -10000, "p_hot not hot: %d", prio_hot);
+        CHECK(prio_cold >= 0, "BUG-subsys-4: never-touched 60-bit p_cold aliased to p_hot (prio=%d)!", prio_cold);
+
+        /* feedback_tid on uninitialized TID must NOT mark substream valid with phantom last_pg==0! */
+        predictor_feedback_tid(p, 555, 1);
+        (void)predictor_observe_tid(p, 555, 500, 0, out, 8);
+        (void)predictor_observe_tid(p, 555, 505, 0, out, 8);
+        size_t nf = predictor_observe_tid(p, 555, 510, 0, out, 8);
+        CHECK(nf >= 2 && out[0] == 515 && out[1] == 520,
+              "feedback_tid phantom last_pg=0 broke fresh stride: nf=%zu out[0]=%" PRIu64,
+              nf, nf ? out[0] : 0);
+        predictor_destroy(p);
+    }
+
+    printf("  [PASS] test_m11_m12_m13_subsys_regressions (IGM4/DCPT phase-shift, period-7 sentinel, LA57/62b, 60b-MJ)\n");
+}
+
+/* 8e. Phase 3 Slice 2 regressions: pruned RAM budget, 6-arm bandit max_depth=1 boundary,
+ * sentinel Bingo region-delta transition, and stats reset preserving memory_bytes. */
+static void test_p3s2_pruned_ram_bandit_and_sentinel_bingo(void) {
+    uint64_t out[16];
+
+    /* 1. Pruned RAM footprint strictly below pre-prune 12.18 MiB + stats reset preservation. */
+    predictor_t *p = predictor_create(PRED_POLICY_HYBRID_H4, 262144, 16, 16);
+    CHECK(p != NULL, "P3S2 create failed");
+    predictor_stats_t st0, st1;
+    predictor_get_stats(p, &st0);
+    CHECK(st0.memory_bytes > 0 && st0.memory_bytes <= 12500000u,
+          "P3S2 pruned RAM regressed: %zu B (> 12.5 MB / 11.92 MiB)", st0.memory_bytes);
+    (void)predictor_observe_tid(p, 1, 10, 0, out, 16);
+    predictor_reset_stats(p);
+    predictor_get_stats(p, &st1);
+    CHECK(st1.observations == 0 && st1.memory_bytes == st0.memory_bytes &&
+          st1.current_depth == st0.current_depth,
+          "P3S2 reset_stats lost memory_bytes (%zu vs %zu) or depth (%u vs %u)",
+          st1.memory_bytes, st0.memory_bytes, st1.current_depth, st0.current_depth);
+    predictor_destroy(p);
+
+    /* 2. Bandit 6-arm max_depth=1 boundary (arm 0 fallback must stay bounded to 1). */
+    predictor_t *p1 = predictor_create(PRED_POLICY_HYBRID_H4, 4096, 1, 12);
+    CHECK(p1 != NULL, "P3S2 max_depth=1 create failed");
+    size_t hits_d1 = 0;
+    for (uint64_t i = 0; i < 128; i++) {
+        size_t n = predictor_observe_tid(p1, 5, 100 + i, 0, out, 16);
+        CHECK(n <= 1, "P3S2 max_depth=1 emitted %zu > 1 at step %" PRIu64, n, i);
+        if (i >= 4 && n == 1 && out[0] == 100 + i + 1) hits_d1++;
+        if ((i & 3u) == 0) predictor_feedback_tid(p1, 5, 1);
+    }
+    CHECK(hits_d1 >= 120, "P3S2 max_depth=1 stride accuracy too low: %zu/124", hits_d1);
+    predictor_destroy(p1);
+
+    /* 3. Sentinel Bingo region-delta sync across fresh 4 MiB region entry. */
+    predictor_t *pb = predictor_create(PRED_POLICY_HYBRID_H4, 131072, 8, 14);
+    CHECK(pb != NULL, "P3S2 sentinel Bingo create failed");
+    const uint8_t offs[6] = {0, 5, 13, 29, 41, 55};
+    uint64_t rng = 0x3141592653589793ULL;
+    for (uint64_t reg = 30; reg < 46; reg++) {
+        uint64_t rbase = reg << 6;
+        uint8_t shuf[5] = {5, 13, 29, 41, 55};
+        for (int i = 4; i > 0; i--) {
+            int j = (int)(splitmix64(&rng) % (uint64_t)(i + 1));
+            uint8_t t = shuf[i]; shuf[i] = shuf[j]; shuf[j] = t;
+        }
+        (void)predictor_observe_tid(pb, 9, rbase + offs[0], 0, out, 8);
+        for (int j = 0; j < 5; j++) (void)predictor_observe_tid(pb, 9, rbase + shuf[j], 0, out, 8);
+    }
+    /* Enter unseen region 900 via sentinel with predicted_prev in region 899 (rdelta = +1). */
+    (void)predictor_observe_tid(pb, 10, (899ULL << 6) + 0ULL, 0, out, 8);
+    size_t nsb = predictor_advance_sentinel_tid(pb, 10, (900ULL << 6) + 0ULL,
+                                                (899ULL << 6) + 55ULL, 0, out, 8);
+    size_t sb_hits = 0;
+    for (int j = 1; j < 6; j++) {
+        if (contains_u64(out, nsb, (900ULL << 6) + offs[j])) sb_hits++;
+    }
+    CHECK(sb_hits >= 4, "P3S2 sentinel Bingo region-delta sync failed: %zu/5 hits (nsb=%zu)", sb_hits, nsb);
+    predictor_destroy(pb);
+
+    printf("  [PASS] test_p3s2_pruned_ram_bandit_and_sentinel_bingo (RAM=%zu B, d1=%zu/124, sent_bingo=%zu/5)\n",
+           st0.memory_bytes, hits_d1, sb_hits);
+}
+
 /* 9. Latency & Bounded Memory Benchmark (< 200 ns/fault on Zen 5, <= 12.5 MiB) */
 static void test_latency_and_memory_envelope(void) {
     const uint64_t N = 262144;
@@ -860,6 +1148,7 @@ static void test_latency_and_memory_envelope(void) {
     }
 
     double t0 = now_ns();
+    double c0 = now_cpu_ns();
     for (size_t i = 0; i < ITERS; i++) {
         uint32_t tid = 1u + (uint32_t)(i & 7u);
         uint64_t pg = (tid <= 4u) ? ((i * 7ULL) % N) : (splitmix64(&rng) % N);
@@ -867,16 +1156,19 @@ static void test_latency_and_memory_envelope(void) {
         sink += n ? out[0] : 0;
     }
     double dt_ns = now_ns() - t0;
+    double cpu_dt_ns = now_cpu_ns() - c0;
     double ns_per_op = dt_ns / (double)ITERS;
+    double cpu_ns_per_op = cpu_dt_ns / (double)ITERS;
     (void)sink;
 
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
-    CHECK(ns_per_op < 200.0, "Critical-path latency too slow: %.1f ns/fault (limit <200 ns)", ns_per_op);
+    CHECK(ns_per_op < 200.0, "Critical-path latency too slow: wall=%.1f ns/fault cpu=%.1f ns/fault (limit <200 ns)",
+          ns_per_op, cpu_ns_per_op);
 #endif
 
     predictor_destroy(p);
-    printf("  [PASS] test_latency_and_memory_envelope (RAM=%zu B (%.2f MiB) <= 13107200 B, latency=%.1f ns/fault)\n",
-           st.memory_bytes, mib, ns_per_op);
+    printf("  [PASS] test_latency_and_memory_envelope (RAM=%zu B (%.2f MiB) <= 13107200 B, wall=%.1f ns/fault, cpu=%.1f ns/fault)\n",
+           st.memory_bytes, mib, ns_per_op, cpu_ns_per_op);
 }
 
 int main(void) {
@@ -891,6 +1183,8 @@ int main(void) {
     test_mockingjay_zipf_vs_scan_eviction();
     test_policies_dirty_decay_512tid_and_aba_aging();
     test_m9_dcpt_depth64_and_sentinel_guard();
+    test_m11_m12_m13_subsys_regressions();
+    test_p3s2_pruned_ram_bandit_and_sentinel_bingo();
     test_latency_and_memory_envelope();
     printf("ALL PREDICTOR TESTS PASSED.\n");
     return 0;

@@ -2,7 +2,10 @@
 #include "tier_arena.h"
 #include "test_util.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,7 +90,10 @@ static uint64_t gcd_u64(uint64_t a, uint64_t b) {
 static uint64_t *build_order(workload_t wl, uint64_t num_pages, uint64_t *out_len) {
     uint64_t len = num_pages;
     uint64_t *order = malloc(len * sizeof(uint64_t));
-    if (!order) abort();
+    if (!order) {
+        perror("malloc order");
+        exit(1);
+    }
 
     if (wl == WL_SEQ_SWEEP) {
         for (uint64_t i = 0; i < len; i++) order[i] = i;
@@ -135,7 +141,10 @@ static double run_all_dram_baseline(workload_t wl, uint64_t num_pages, size_t pa
     size_t wpp = page_size / sizeof(uint64_t);
     uint64_t *mem = mmap(NULL, total_bytes, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
-    if (mem == MAP_FAILED) abort();
+    if (mem == MAP_FAILED) {
+        perror("mmap all_dram baseline");
+        exit(1);
+    }
     for (uint64_t p = 0; p < num_pages; p++) {
         mem[p * wpp] = (p ^ 0x123456ULL) * 0x9e3779b97f4a7c15ULL;
     }
@@ -192,7 +201,15 @@ static void run_tiered_case(const char *dir,
     tier_arena_t *arena = NULL;
     int rc = tier_arena_create(&cfg, &arena);
     if (rc != 0) {
-        fprintf(stderr, "tier_arena_create failed: %d (need sudo/CAP_SYS_PTRACE)\n", rc);
+        int err = rc < 0 ? -rc : rc;
+        fprintf(stderr, "tier_arena_create failed (%s/%s): %s (%d)",
+                workload_name(wl), pol_name, strerror(err), rc);
+        if (err == EPERM || err == EACCES) {
+            fprintf(stderr, " (check vm.unprivileged_userfaultfd=1 or CAP_SYS_PTRACE)");
+        } else if (err == EINVAL) {
+            fprintf(stderr, " (check O_DIRECT backing dir, dram_budget_pages, or parameters)");
+        }
+        fprintf(stderr, "\n");
         exit(1);
     }
 
@@ -210,8 +227,13 @@ static void run_tiered_case(const char *dir,
     }
 
     /* Evict everything so Pass 2 starts cold from real NVMe SSD (no warm-cache bias!) */
-    if (tier_arena_evict_all(arena) != 0) {
-        fprintf(stderr, "evict_all failed\n");
+    int erc = tier_arena_evict_all(arena);
+    if (erc != 0) {
+        int err = erc < 0 ? -erc : erc;
+        fprintf(stderr, "tier_arena_evict_all failed (%s/%s): %s (%d)\n",
+                workload_name(wl), pol_name, strerror(err), erc);
+        free(order);
+        tier_arena_destroy(arena);
         exit(1);
     }
     tier_arena_reset_stats(arena);
@@ -247,17 +269,109 @@ static void run_tiered_case(const char *dir,
     tier_arena_destroy(arena);
 }
 
+static int is_tmp_prefix(const char *p) {
+    return strcmp(p, "/tmp") == 0 || strncmp(p, "/tmp/", 5) == 0;
+}
+
+static int resolves_under_tmp(const char *dir) {
+    if (!dir || dir[0] == '\0') return 0;
+    if (is_tmp_prefix(dir)) return 1;
+    char probe[PATH_MAX];
+    char resolved[PATH_MAX];
+    if (strlen(dir) >= sizeof(probe)) return 0;
+    strcpy(probe, dir);
+    for (;;) {
+        if (realpath(probe, resolved) != NULL) {
+            return is_tmp_prefix(resolved);
+        }
+        char *slash = strrchr(probe, '/');
+        if (!slash) {
+            return (realpath(".", resolved) != NULL) && is_tmp_prefix(resolved);
+        }
+        if (slash == probe) {
+            probe[1] = '\0';
+            return (realpath(probe, resolved) != NULL) && is_tmp_prefix(resolved);
+        }
+        *slash = '\0';
+    }
+}
+
+static int parse_u64_strict(const char *s, const char *name, uint64_t min_v, uint64_t max_v, uint64_t *out) {
+    if (!s || s[0] == '\0' || !isdigit((unsigned char)s[0])) {
+        fprintf(stderr, "ERROR: invalid %s '%s' (expected unsigned integer in %" PRIu64 "..%" PRIu64 ")\n",
+                name, s ? s : "(null)", min_v, max_v);
+        return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v < min_v || v > max_v) {
+        fprintf(stderr, "ERROR: %s '%s' out of range [%" PRIu64 "..%" PRIu64 "]\n",
+                name, s, min_v, max_v);
+        return -1;
+    }
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static void usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s [backing_dir] [arena_mib (1..16384)] [dram_pct (1..99)] [compute_iters]\n"
+            "  Default backing_dir: $NVFOLIO_CACHE_DIR or $HOME/.cache/nvfolio (avoid tmpfs /tmp for O_DIRECT).\n",
+            prog);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        usage(argv[0]);
+        return 0;
+    }
+    if (argc > 5) {
+        usage(argv[0]);
+        return 2;
+    }
+
     char default_dir[384];
     const char *dir = (argc > 1) ? argv[1] : nvfolio_default_cache_dir(default_dir, sizeof(default_dir));
-    uint64_t arena_mib = (argc > 2) ? (uint64_t)strtoull(argv[2], NULL, 10) : 1024;
-    uint64_t dram_pct = (argc > 3) ? (uint64_t)strtoull(argv[3], NULL, 10) : 25;
-    uint32_t compute_iters = (argc > 4) ? (uint32_t)strtoul(argv[4], NULL, 10) : 0;
-    mkdir(dir, 0755);
+    uint64_t arena_mib = 1024;
+    uint64_t dram_pct = 25;
+    uint64_t iters_u64 = 0;
+
+    if (argc > 2 && parse_u64_strict(argv[2], "arena_mib", 1, 16384, &arena_mib) != 0) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (argc > 3 && parse_u64_strict(argv[3], "dram_pct", 1, 99, &dram_pct) != 0) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (argc > 4 && parse_u64_strict(argv[4], "compute_iters", 0, UINT32_MAX, &iters_u64) != 0) {
+        usage(argv[0]);
+        return 2;
+    }
+    uint32_t compute_iters = (uint32_t)iters_u64;
+
+    if (!dir || dir[0] == '\0') {
+        fprintf(stderr, "ERROR: backing_dir must be non-empty\n");
+        usage(argv[0]);
+        return 2;
+    }
+    if (resolves_under_tmp(dir)) {
+        fprintf(stderr, "WARNING: backing dir '%s' resolves under /tmp (tmpfs rejects O_DIRECT; prefer $HOME/.cache/nvfolio)\n", dir);
+    }
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+        perror("mkdir backing dir");
+        return 1;
+    }
 
     const size_t page_size = 65536;
     const uint64_t num_pages = (arena_mib * 1024ULL * 1024ULL) / page_size;
     const uint64_t budget_pages = (num_pages * dram_pct) / 100ULL;
+    if (num_pages < 4 || budget_pages == 0) {
+        fprintf(stderr, "ERROR: arena_mib=%" PRIu64 " and dram_pct=%" PRIu64 " yield num_pages=%" PRIu64 ", budget_pages=%" PRIu64 " (need >=4 pages and >=1 budget page)\n",
+                arena_mib, dram_pct, num_pages, budget_pages);
+        return 2;
+    }
 
     printf("=== First-Principles NVMe Predictive Memory Tierer Benchmark ===\n");
     printf("Arena: %" PRIu64 " MiB (%" PRIu64 " x %zu KiB folios) | DRAM Budget: %" PRIu64 "%% (%" PRIu64 " MiB) | compute_iters=%u | O_DIRECT NVMe\n\n",

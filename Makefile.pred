@@ -1,22 +1,2 @@
-# Predictor unit & sanitizer test targets
-CC ?= gcc
-MARCH ?= native
-PRED_CFLAGS := -O3 -march=$(MARCH) -Wall -Wextra -Werror -std=gnu11 -pthread
-PRED_SAN_CFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -std=gnu11 -pthread
-
-.PHONY: test-predictor test-predictor-san clean-predictor
-
-test_predictor: test_predictor.c predictor.c predictor.h
-	$(CC) $(PRED_CFLAGS) test_predictor.c predictor.c -o $@ -pthread
-
-test_predictor_san: test_predictor.c predictor.c predictor.h
-	$(CC) $(PRED_SAN_CFLAGS) test_predictor.c predictor.c -o $@ -pthread
-
-test-predictor: test_predictor
-	./test_predictor
-
-test-predictor-san: test_predictor_san
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ASAN_OPTIONS=detect_leaks=1 ./test_predictor_san
-
-clean-predictor:
-	rm -f test_predictor test_predictor_san
+# Compatibility shim — all targets now live in Makefile
+include Makefile

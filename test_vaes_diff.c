@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,6 +195,16 @@ static void test_boundary_and_large_subpages(void) {
     vaes_hash_4k_scalar_keyed(NULL, &k, &z);
     CHECK(z.lo == 0 && z.hi == 0, "vaes_hash_4k_scalar_keyed(NULL) did not zero *out");
 
+    /* BUG-subsys-6: vaes_digest_64k(NULL, &d64) MUST deterministically zero *out (matching vaes_hash_4k). */
+    vaes_folio64k_digest_t d64;
+    memset(&d64, 0xAA, sizeof(d64));
+    vaes_digest_64k(NULL, &d64);
+    for (size_t s = 0; s < VAES_64K_SUBPAGES; s++) {
+        CHECK(d64.sub[s].lo == 0 && d64.sub[s].hi == 0,
+              "vaes_digest_64k(NULL) did not zero sub[%zu]", s);
+    }
+    vaes_digest_64k(NULL, NULL);
+
     CHECK(vaes_digest_folio(buf, 64, d) == 0, "64-subpage digest failed");
     buf[63 * 4096 + 7] ^= 0x40;
     uint64_t m64 = vaes_diff_folio(buf, 64, d, NULL);
@@ -361,6 +372,183 @@ static void test_two_block_forgery_resistance(void) {
     free(forged);
 }
 
+/* M9: 100% bit-exact parity across AVX-512 VAES, AES-NI, and scalar backends on
+ * random, boundary, and all-zero 64 KiB folios (plus NULL/invalid backend edge cases). */
+static void test_cross_backend_64k_parity(void) {
+    uint8_t *folio = aligned_alloc(4096, 65536 + 4096);
+    CHECK(folio != NULL, "alloc 64K+4K failed");
+    if (!folio) return;
+
+    const int has_aesni  = vaes_backend_supported(VAES_BACKEND_AESNI);
+    const int has_avx512 = vaes_backend_supported(VAES_BACKEND_AVX512);
+    CHECK(vaes_backend_supported(VAES_BACKEND_SCALAR) == 1, "scalar backend must be supported");
+    CHECK(vaes_backend_supported(VAES_BACKEND_AUTO) == 1, "auto backend must be supported");
+    CHECK(vaes_backend_supported((vaes_backend_t)99) == 0, "invalid backend must report unsupported");
+    const char *active_name = vaes_diff_backend_name();
+    if (has_avx512) {
+        CHECK(strcmp(active_name, "avx512-vaes2") == 0,
+              "CPU supports AVX-512 VAES but active backend is '%s'", active_name);
+    } else if (has_aesni) {
+        CHECK(strcmp(active_name, "aesni-aes128") == 0,
+              "CPU supports AES-NI but active backend is '%s'", active_name);
+    } else {
+        CHECK(strcmp(active_name, "scalar-aes128") == 0,
+              "expected scalar-aes128 fallback, got '%s'", active_name);
+    }
+
+    /* Verify error & NULL semantics on vaes_hash_4k_with_backend. */
+    vaes_digest128_t tmp = {0xdeadbeefULL, 0xcafebabeULL};
+    CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_SCALAR, folio, NULL, NULL) == -EINVAL,
+          "NULL out must return -EINVAL");
+    CHECK(vaes_hash_4k_with_backend((vaes_backend_t)99, folio, NULL, &tmp) == -EINVAL,
+          "invalid backend must return -EINVAL");
+    CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_SCALAR, NULL, NULL, &tmp) == 0 &&
+          tmp.lo == 0 && tmp.hi == 0,
+          "NULL page4k must zero *out and return 0");
+    if (has_aesni) {
+        tmp = (vaes_digest128_t){0x1111ULL, 0x2222ULL};
+        CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_AESNI, NULL, NULL, &tmp) == 0 &&
+              tmp.lo == 0 && tmp.hi == 0,
+              "AES-NI NULL page4k must zero *out");
+    }
+    if (has_avx512) {
+        tmp = (vaes_digest128_t){0x3333ULL, 0x4444ULL};
+        CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_AVX512, NULL, NULL, &tmp) == 0 &&
+              tmp.lo == 0 && tmp.hi == 0,
+              "AVX-512 NULL page4k must zero *out");
+    }
+
+    const vaes_digest128_t keys[3] = {
+        {0ULL, 0ULL},
+        {0x0123456789abcdefULL, 0xfedcba9876543210ULL},
+        {0xffffffffffffffffULL, 0x8000000000000001ULL},
+    };
+
+    /* 8 full 64 KiB folio patterns:
+     * 0: all-zero, 1: all-0xFF, 2: boundary single-bit offsets per subpage,
+     * 3: byte ramp, 4..6: deterministic random, 7: unaligned (+7B) random folio. */
+    for (int pat = 0; pat < 8; pat++) {
+        uint8_t *f = (pat == 7) ? (folio + 7) : folio;
+        if (pat == 0) {
+            memset(f, 0x00, 65536);
+        } else if (pat == 1) {
+            memset(f, 0xff, 65536);
+        } else if (pat == 2) {
+            memset(f, 0x00, 65536);
+            static const size_t b_offs[16] = {
+                0, 1, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 1024, 2047, 4094, 4095
+            };
+            for (size_t s = 0; s < VAES_64K_SUBPAGES; s++) {
+                f[s * VAES_SUBPAGE_BYTES + b_offs[s]] = (uint8_t)(1u << (s & 7u));
+            }
+        } else if (pat == 3) {
+            for (size_t i = 0; i < 65536; i++) f[i] = (uint8_t)((i * 131u + 17u) & 0xffu);
+        } else {
+            fill_deterministic(f, 65536, 0xa5a5000000000000ULL + (uint64_t)pat * 0x9e3779b97f4a7c15ULL);
+        }
+
+        for (int ki = -1; ki < 3; ki++) {
+            const vaes_digest128_t *kp = (ki < 0) ? NULL : &keys[ki];
+            vaes_digest128_t auto_folio[VAES_64K_SUBPAGES];
+            CHECK(vaes_digest_folio_keyed(f, VAES_64K_SUBPAGES, kp, auto_folio) == 0,
+                  "vaes_digest_folio_keyed failed pat=%d ki=%d", pat, ki);
+
+            for (size_t s = 0; s < VAES_64K_SUBPAGES; s++) {
+                const uint8_t *sp = f + s * VAES_SUBPAGE_BYTES;
+                vaes_digest128_t d_scalar, d_auto;
+                CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_SCALAR, sp, kp, &d_scalar) == 0,
+                      "scalar hash failed");
+                CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_AUTO, sp, kp, &d_auto) == 0,
+                      "auto hash failed");
+                CHECK(d_auto.lo == d_scalar.lo && d_auto.hi == d_scalar.hi,
+                      "pat=%d ki=%d sub=%zu AUTO vs SCALAR mismatch", pat, ki, s);
+                CHECK(auto_folio[s].lo == d_scalar.lo && auto_folio[s].hi == d_scalar.hi,
+                      "pat=%d ki=%d sub=%zu folio AUTO vs SCALAR mismatch", pat, ki, s);
+
+                if (has_aesni) {
+                    vaes_digest128_t d_aesni;
+                    CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_AESNI, sp, kp, &d_aesni) == 0,
+                          "aesni hash failed");
+                    CHECK(d_aesni.lo == d_scalar.lo && d_aesni.hi == d_scalar.hi,
+                          "pat=%d ki=%d sub=%zu AESNI vs SCALAR mismatch: (%016" PRIx64 ",%016" PRIx64 ") vs (%016" PRIx64 ",%016" PRIx64 ")",
+                          pat, ki, s, d_aesni.lo, d_aesni.hi, d_scalar.lo, d_scalar.hi);
+                }
+                if (has_avx512) {
+                    vaes_digest128_t d_avx512;
+                    CHECK(vaes_hash_4k_with_backend(VAES_BACKEND_AVX512, sp, kp, &d_avx512) == 0,
+                          "avx512 hash failed");
+                    CHECK(d_avx512.lo == d_scalar.lo && d_avx512.hi == d_scalar.hi,
+                          "pat=%d ki=%d sub=%zu AVX512 vs SCALAR mismatch: (%016" PRIx64 ",%016" PRIx64 ") vs (%016" PRIx64 ",%016" PRIx64 ")",
+                          pat, ki, s, d_avx512.lo, d_avx512.hi, d_scalar.lo, d_scalar.hi);
+                }
+            }
+        }
+    }
+
+    free(folio);
+}
+
+typedef struct {
+    const uint8_t *folio;
+    const vaes_digest128_t *expected;
+    vaes_digest128_t key;
+    int tid;
+    int errs;
+} vaes_mt_arg_t;
+
+static void *vaes_mt_worker(void *arg) {
+    vaes_mt_arg_t *a = (vaes_mt_arg_t *)arg;
+    const char *name = vaes_diff_backend_name();
+    if (!name || name[0] == '\0') a->errs++;
+
+    for (int iter = 0; iter < 64; iter++) {
+        vaes_digest128_t out[VAES_64K_SUBPAGES];
+        uint64_t mask = UINT64_MAX;
+        if (vaes_digest_folio_keyed(a->folio, VAES_64K_SUBPAGES, &a->key, out) != 0) a->errs++;
+        if (vaes_diff_folio_checked(a->folio, VAES_64K_SUBPAGES, a->expected, NULL, &a->key, &mask) != 0 || mask != 0) {
+            a->errs++;
+        }
+        for (size_t s = 0; s < VAES_64K_SUBPAGES; s++) {
+            if (out[s].lo != a->expected[s].lo || out[s].hi != a->expected[s].hi) {
+                a->errs++;
+            }
+        }
+        if (vaes_backend_supported(VAES_BACKEND_AESNI)) {
+            vaes_digest128_t d;
+            if (vaes_hash_4k_with_backend(VAES_BACKEND_AESNI, a->folio, &a->key, &d) != 0 ||
+                d.lo != a->expected[0].lo || d.hi != a->expected[0].hi) {
+                a->errs++;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_dispatch_safety(void) {
+    uint8_t *folio = aligned_alloc(4096, 65536);
+    CHECK(folio != NULL, "alloc mt folio failed");
+    if (!folio) return;
+
+    fill_deterministic(folio, 65536, 0x20261207deadbeefULL);
+    const vaes_digest128_t key = {0x13579bdf2468ace0ULL, 0xfdb97531eca86420ULL};
+    vaes_digest128_t expected[VAES_64K_SUBPAGES];
+    for (size_t s = 0; s < VAES_64K_SUBPAGES; s++) {
+        vaes_hash_4k_scalar_keyed(folio + s * VAES_SUBPAGE_BYTES, &key, &expected[s]);
+    }
+
+    pthread_t th[4];
+    vaes_mt_arg_t args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i] = (vaes_mt_arg_t){.folio = folio, .expected = expected, .key = key, .tid = i, .errs = 0};
+        CHECK(pthread_create(&th[i], NULL, vaes_mt_worker, &args[i]) == 0, "pthread_create %d failed", i);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(args[i].errs == 0, "mt worker %d had %d errors", i, args[i].errs);
+    }
+    free(folio);
+}
+
 static void bench_tier(const char *label, size_t n_folios, int reps) {
     const size_t bytes = n_folios * 65536;
     uint8_t *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
@@ -401,6 +589,8 @@ int main(void) {
     test_boundary_and_large_subpages();
     test_bitexact_vaes_vs_scalar_and_keying();
     test_two_block_forgery_resistance();
+    test_cross_backend_64k_parity();
+    test_concurrent_dispatch_safety();
     if (g_failures == 0) {
         printf("Functional tests: PASS (0 failures)\n");
         bench_tier("L1/L2 hot (64 KiB)", 1, 4096);

@@ -4,12 +4,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Bounded-memory (<= 12.5 MiB), sub-microsecond online page-access predictor
  * and Belady-mimicking eviction priority engine (pure computation, zero OS I/O).
  * Combines 2-level per-TID + spatial sub-stream isolation, 4-tier HYBRID-H4
  * prediction (Modular Multi-Stride, shift-invariant DCPT, Bingo 4 MiB spatial
- * read/dirty footprints, 4-way 2-branch IGM-4), Wave-Bloom + Zero-I/O Shadow
+ * footprints, 4-way 2-branch IGM-4), Wave-Bloom + Zero-I/O Shadow
  * Probing, a Pythia-style SARSA depth bandit, and MOCKINGJAY-NVMe eviction.
  *
  * Threading / ownership contract:
@@ -110,5 +114,9 @@ int32_t predictor_evict_priority(const predictor_t *pred, uint64_t page_idx);
 
 void predictor_reset_stats(predictor_t *pred);
 void predictor_get_stats(const predictor_t *pred, predictor_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MEMTIER_PREDICTOR_H */

@@ -1,5 +1,6 @@
 # Compiled objects and binaries
 *.o
+*.d
 test_memtier
 test_memtier_asan
 test_memtier_tsan
@@ -9,6 +10,8 @@ test_memtier_w2_tsan
 test_wave2_arena
 test_wave2_arena_asan
 test_wave2_arena_tsan
+test_wave2_asan
+test_wave2_tsan
 test_predictor
 test_predictor_san
 test_l15_zpool
@@ -24,6 +27,10 @@ nvfoliod/nvfoliod
 nvfoliod/test_nvfoliod
 nvfoliod/test_nvfoliod_asan
 nvfoliod/bench_nvfoliod
+
+# nvfolio-cuda generated artifacts
+nvfolio-cuda/libnvfolio_cuda.a
+nvfolio-cuda/test_nvfolio_cuda
 
 # Python & TLA+ / TLC scratch
 __pycache__/
