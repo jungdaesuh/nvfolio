@@ -1872,18 +1872,18 @@ static void test_15_f2_pool_flush_preserves_dirty_while_pinned(const char *test_
 /* ---------- Test 16 (Finding 3): Clean Slot Reuse Ordered After Caller Reader Kernels ---------- */
 
 __global__ static void slow_verify_kernel(const uint64_t *buf, size_t n_words, uint64_t page_idx,
-                                          uint64_t gen, int spin_iters, unsigned long long *errs) {
+                                          uint64_t gen, long long wait_cycles, unsigned long long *errs) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_words) return;
-    /* Burn deterministic cycles before reading so unsynchronized H2D slot reuse would overwrite buf. */
-    uint64_t acc = idx ^ gen;
-    for (int s = 0; s < spin_iters; s++) {
-        acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+    /* Real GPU clock64() delay (cannot be optimized away by nvcc) so an unsynchronized
+     * H2D refill into this slot will clobber buf before the read below executes. */
+    long long t0 = clock64();
+    while (clock64() - t0 < wait_cycles) {
     }
     uint64_t got = buf[idx];
     uint64_t exp = expected_word(page_idx, idx, gen);
-    if (got != exp || acc == 0xdeadbeefdeadbeefULL) {
-        if (got != exp) atomicAdd(errs, 1ULL);
+    if (got != exp) {
+        atomicAdd(errs, 1ULL);
     }
 }
 
@@ -1938,7 +1938,7 @@ static void test_16_f3_pool_release_orders_slot_reuse(const char *test_dir) {
             CHECK_CUDA(cudaMemsetAsync(d_errs, 0, sizeof(*d_errs), st));
             int blocks = (int)((n_words + 255u) / 256u);
             slow_verify_kernel<<<blocks, 256, 0, st>>>((const uint64_t *)pa, n_words, pg_a, 160ULL,
-                                                       20000, d_errs);
+                                                       8000000LL, d_errs);
             CHECK_CUDA(cudaGetLastError());
 
             /* Release WITHOUT cudaDeviceSynchronize() and immediately refill sole slot with pg_b! */
