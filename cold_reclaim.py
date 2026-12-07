@@ -635,7 +635,8 @@ def evaluate_refault_backoff(
         if rec_b > 0:
             d_refault = max(0, sc.refault_anon_pages - int(entry.get("refault_anon_pages", 0)))
             d_zswpin = max(0, sc.zswpin_pages - int(entry.get("zswpin_pages", 0)))
-            bounced_b = (d_refault + d_zswpin) * PAGE_SIZE
+            # Use max rather than sum because zswap refaults can increment both counters.
+            bounced_b = max(d_refault, d_zswpin) * PAGE_SIZE
             if bounced_b * 100.0 >= rec_b * refault_bounce_pct:
                 runs = min(int(entry.get("backoff_runs", 0)) + 1, 6)
                 cooldown = min(base_backoff_sec * (2.0 ** (runs - 1)), max_backoff_sec)
