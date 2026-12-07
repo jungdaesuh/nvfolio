@@ -340,6 +340,18 @@ validate_state_env_values() {
     case "$had_99_zram_conf" in 0|1) ;; *) die "invalid HAD_99_ZRAM_CONF=${had_99_zram_conf} in ${state_env}" ;; esac
     case "$had_zram_gen_conf" in 0|1) ;; *) die "invalid HAD_ZRAM_GENERATOR_CONF=${had_zram_gen_conf} in ${state_env}" ;; esac
     case "$pre_zram0_existed" in 0|1) ;; *) die "invalid PRE_ZRAM0_EXISTED=${pre_zram0_existed} in ${state_env}" ;; esac
+    if [[ -n "${state_orig_swapfile_gib:-}" ]] && { [[ ! "$state_orig_swapfile_gib" =~ ^[1-9][0-9]*$ ]] || (( 10#$state_orig_swapfile_gib > 1048576 )); }; then
+        die "invalid ORIG_SWAPFILE_GIB=${state_orig_swapfile_gib} in ${state_env}"
+    fi
+    if [[ -n "${pre_vm_swappiness:-}" ]] && { [[ ! "$pre_vm_swappiness" =~ ^[0-9]{1,3}$ ]] || (( 10#$pre_vm_swappiness > 200 )); }; then
+        die "invalid PRE_VM_SWAPPINESS=${pre_vm_swappiness} in ${state_env}"
+    fi
+    if [[ -n "${pre_vm_page_cluster:-}" ]] && { [[ ! "$pre_vm_page_cluster" =~ ^[0-9]{1,2}$ ]] || (( 10#$pre_vm_page_cluster > 31 )); }; then
+        die "invalid PRE_VM_PAGE_CLUSTER=${pre_vm_page_cluster} in ${state_env}"
+    fi
+    if [[ -n "${pre_vm_compaction:-}" ]] && { [[ ! "$pre_vm_compaction" =~ ^[0-9]{1,3}$ ]] || (( 10#$pre_vm_compaction > 100 )); }; then
+        die "invalid PRE_VM_COMPACTION_PROACTIVENESS=${pre_vm_compaction} in ${state_env}"
+    fi
 }
 
 verify_zram0_backing_dev() {

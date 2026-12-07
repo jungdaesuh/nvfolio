@@ -757,7 +757,7 @@ class ColdReclaimTests(unittest.TestCase):
                 root / "rb", rollback_sh, partuuid=test_uuid, lsblk_mnt="[SWAP]", lsblk_fstype="swap", swap_active=True
             )
             p_rb = subprocess.run(
-                ["bash", str(sb_rb), "--partuuid", test_uuid, "--dry-run"],
+                ["bash", str(sb_rb), "--partuuid", test_uuid, "--backup-root", str(sb_backup_root), "--dry-run"],
                 capture_output=True, text=True, env=env_rb, check=True,
             )
             self.assertIn("Step 0: Pre-flight Validation", p_rb.stdout)
@@ -767,9 +767,31 @@ class ColdReclaimTests(unittest.TestCase):
             self.assertGreater(idx_rb_stage, idx_rb_zram, "zram0 restoration must precede apply stage swap cleanup")
             self.assertIn("try-restart earlyoom.service", p_rb.stdout)
             idx_rb_swapoff = p_rb.stdout.find("[DRY-RUN] swapoff -- /dev/nvme9n1p2")
+            idx_rb_disable_nvme = p_rb.stdout.find(
+                r"[DRY-RUN] systemctl disable --now dev-disk-by\x2dpartuuid-11111111\x2d2222\x2d3333\x2d4444\x2d555555555555.swap"
+            )
             idx_rb_wipefs = p_rb.stdout.find("[DRY-RUN] wipefs -a /dev/disk/by-partuuid/")
             self.assertGreater(idx_rb_swapoff, -1, "rollback dry-run Step 2 must preview swapoff before wipefs")
-            self.assertGreater(idx_rb_wipefs, idx_rb_swapoff, "wipefs must appear after swapoff in rollback dry-run")
+            self.assertGreater(
+                idx_rb_disable_nvme, idx_rb_swapoff,
+                "systemctl disable --now on NVMe swap unit must appear after swapoff in rollback dry-run",
+            )
+            self.assertGreater(idx_rb_wipefs, idx_rb_disable_nvme, "wipefs must appear after disable --now in rollback dry-run")
+            idx_rb_step4 = p_rb.stdout.find("Step 4: Restore ")
+            self.assertGreater(idx_rb_step4, -1, "rollback dry-run missing Step 4")
+            step4_out = p_rb.stdout[idx_rb_step4:]
+            idx_rb_sf_swapoff = step4_out.find("[DRY-RUN] swapoff -- /swapfile\n")
+            idx_rb_sf_stop = step4_out.find("[DRY-RUN] systemctl stop swapfile.swap\n")
+            idx_rb_sf_rm = step4_out.find("[DRY-RUN] rm -f /swapfile\n")
+            self.assertGreater(idx_rb_sf_swapoff, -1, "rollback dry-run Step 4 missing swapoff -- /swapfile")
+            self.assertGreater(
+                idx_rb_sf_stop, idx_rb_sf_swapoff,
+                "rollback dry-run Step 4 must stop swapfile.swap after swapoff -- /swapfile",
+            )
+            self.assertGreater(
+                idx_rb_sf_rm, idx_rb_sf_stop,
+                "rollback dry-run Step 4 must rm -f /swapfile after stopping swapfile.swap",
+            )
 
             # 2) Verify is_swap_active, other_swap_free_kib, swap_used_kib, mem_available_kib, and read_host_psi_avg10.
             fake_swaps = root / "swaps"
@@ -3026,18 +3048,24 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             self.assertTrue(fake_sf2.exists(), "rm -f must not run when swap stays active")
             self.assertNotIn("rm -f", trace2.read_text())
 
-        # 2) Verify both apply and rollback scripts enforce swapoff-before-unit-stop and TimeoutSec=infinity.
+        # 2) Verify both apply and rollback scripts enforce swapoff-before-unit-stop and finite TimeoutSec=900.
         apply_txt = apply_sh.read_text()
-        self.assertGreaterEqual(
-            apply_txt.count("TimeoutSec=infinity"), 2,
-            "Both generated .swap units in apply_swap_migration.sh must set TimeoutSec=infinity",
-        )
-        self.assertIn('safe_swapoff_and_remove "$FINAL_SWAPFILE"', apply_txt)
-        self.assertIn('"$SWAPFILE_UNIT"', apply_txt)
-        self.assertNotRegex(
+        swap_sections = re.findall(r"\[Swap\](.*?)\[Install\]", apply_txt, flags=re.S)
+        self.assertEqual(len(swap_sections), 2, "apply_swap_migration.sh must generate exactly 2 [Swap] unit sections")
+        for idx, sec in enumerate(swap_sections):
+            self.assertRegex(
+                sec, r"(?m)^TimeoutSec=900$",
+                f"Generated [Swap] section #{idx + 1} in apply_swap_migration.sh must set finite TimeoutSec=900",
+            )
+            self.assertNotIn("TimeoutSec=infinity", sec)
+        self.assertRegex(
             apply_txt,
-            r'systemctl stop "\$SWAPFILE_UNIT"\n\s*safe_swapoff_and_remove',
-            "apply_swap_migration.sh must not stop SWAPFILE_UNIT before swapoff",
+            r'safe_swapoff_and_remove\s+"\$FINAL_SWAPFILE"\s+"[^"]+"\s+"\$SWAPFILE_UNIT"',
+            "apply_swap_migration.sh must delegate SWAPFILE_UNIT stop to safe_swapoff_and_remove",
+        )
+        self.assertNotIn(
+            'systemctl stop "$SWAPFILE_UNIT"', apply_txt,
+            "apply_swap_migration.sh must not call systemctl stop SWAPFILE_UNIT outside safe_swapoff_and_remove",
         )
 
         rb_txt = rollback_sh.read_text()
@@ -3047,11 +3075,81 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             idx_swapoff_nvme, idx_disable_nvme,
             "rollback_swap_migration.sh must swapoff nvme0_real BEFORE systemctl disable --now",
         )
-        self.assertNotRegex(
+        self.assertRegex(
             rb_txt,
-            r'systemctl stop "\$SWAPFILE_UNIT"\n\s*safe_swapoff_and_remove',
-            "rollback_swap_migration.sh must not stop SWAPFILE_UNIT before swapoff",
+            r'safe_swapoff_and_remove\s+"\$FINAL_SWAPFILE"\s+"[^"]+"\s+"\$SWAPFILE_UNIT"',
+            "rollback_swap_migration.sh Step 4 must delegate SWAPFILE_UNIT stop to safe_swapoff_and_remove",
         )
+        self.assertNotIn(
+            'systemctl stop "$SWAPFILE_UNIT"', rb_txt,
+            "rollback_swap_migration.sh must not call systemctl stop SWAPFILE_UNIT outside safe_swapoff_and_remove",
+        )
+
+        # 3) Finding 7: verify apply records original swapfile GiB & runtime vm.* sysctls and rollback restores them.
+        test_uuid = "11111111-2222-3333-4444-555555555555"
+        with tempfile.TemporaryDirectory() as td3:
+            root3 = Path(td3)
+            sb_apply3, env_apply3 = self._build_swap_migration_sandbox(root3 / "a", apply_sh, partuuid=test_uuid)
+            p_a3 = subprocess.run(
+                ["bash", str(sb_apply3), "--partuuid", test_uuid, "--backup-root", str(root3 / "bk_a"), "--dry-run"],
+                capture_output=True, text=True, env=env_apply3, check=True,
+            )
+            for key in ("ORIG_SWAPFILE_GIB=", "PRE_VM_SWAPPINESS=", "PRE_VM_PAGE_CLUSTER=", "PRE_VM_COMPACTION_PROACTIVENESS="):
+                self.assertIn(key, p_a3.stdout, f"apply dry-run state.env missing {key}")
+
+            sb_rb3, env_rb3 = self._build_swap_migration_sandbox(
+                root3 / "r", rollback_sh, partuuid=test_uuid, lsblk_mnt="[SWAP]", lsblk_fstype="swap", swap_active=True
+            )
+            bk_orig = root3 / "bk_r" / "20261207_000000"
+            bk_orig.mkdir(parents=True)
+            (root3 / "bk_r" / "original").symlink_to(bk_orig.name)
+            (bk_orig / "state.env").write_text(
+                "PRE_ZSWAP_ENABLED=N\nPRE_MTHP_64K_ENABLED=never\nPRE_SWAPFILE_UNIT_EXISTED=0\n"
+                "PRE_ZRAM_WB_TIMER_ACTIVE=0\nHAD_99_ZRAM_CONF=0\nHAD_ZRAM_GENERATOR_CONF=0\n"
+                "PRE_ZRAM0_EXISTED=1\nSWAPFILE_UNIT=swapfile.swap\nSWAPFILE_PATH=/swapfile\n"
+                "ORIG_SWAPFILE_GIB=48\nPRE_VM_SWAPPINESS=42\nPRE_VM_PAGE_CLUSTER=2\nPRE_VM_COMPACTION_PROACTIVENESS=0\n"
+            )
+            p_r3 = subprocess.run(
+                ["bash", str(sb_rb3), "--partuuid", test_uuid, "--backup-root", str(root3 / "bk_r"), "--dry-run"],
+                capture_output=True, text=True, env=env_rb3, check=True,
+            )
+            self.assertIn("[DRY-RUN] fallocate -l 48G /swapfile", p_r3.stdout)
+            self.assertIn("[DRY-RUN] sysctl -w vm.swappiness=42", p_r3.stdout)
+            self.assertIn("[DRY-RUN] sysctl -w vm.page-cluster=2", p_r3.stdout)
+            self.assertIn("[DRY-RUN] sysctl -w vm.compaction_proactiveness=0", p_r3.stdout)
+
+            # Explicit CLI --orig-swapfile-gib overrides recorded state.env value.
+            p_r3_ov = subprocess.run(
+                ["bash", str(sb_rb3), "--partuuid", test_uuid, "--backup-root", str(root3 / "bk_r"),
+                 "--orig-swapfile-gib", "24", "--dry-run"],
+                capture_output=True, text=True, env=env_rb3, check=True,
+            )
+            self.assertIn("[DRY-RUN] fallocate -l 24G /swapfile", p_r3_ov.stdout)
+
+            # Malformed recorded values fail closed.
+            (bk_orig / "state.env").write_text(
+                "PRE_ZSWAP_ENABLED=N\nPRE_MTHP_64K_ENABLED=never\nPRE_SWAPFILE_UNIT_EXISTED=0\n"
+                "PRE_ZRAM_WB_TIMER_ACTIVE=0\nHAD_99_ZRAM_CONF=0\nHAD_ZRAM_GENERATOR_CONF=0\n"
+                "PRE_ZRAM0_EXISTED=1\nORIG_SWAPFILE_GIB=0\n"
+            )
+            p_bad_sz = subprocess.run(
+                ["bash", str(sb_rb3), "--partuuid", test_uuid, "--backup-root", str(root3 / "bk_r"), "--dry-run"],
+                capture_output=True, text=True, env=env_rb3, check=False,
+            )
+            self.assertNotEqual(p_bad_sz.returncode, 0)
+            self.assertIn("invalid ORIG_SWAPFILE_GIB", p_bad_sz.stderr)
+
+            (bk_orig / "state.env").write_text(
+                "PRE_ZSWAP_ENABLED=N\nPRE_MTHP_64K_ENABLED=never\nPRE_SWAPFILE_UNIT_EXISTED=0\n"
+                "PRE_ZRAM_WB_TIMER_ACTIVE=0\nHAD_99_ZRAM_CONF=0\nHAD_ZRAM_GENERATOR_CONF=0\n"
+                "PRE_ZRAM0_EXISTED=1\nPRE_VM_SWAPPINESS=250\n"
+            )
+            p_bad_sw = subprocess.run(
+                ["bash", str(sb_rb3), "--partuuid", test_uuid, "--backup-root", str(root3 / "bk_r"), "--dry-run"],
+                capture_output=True, text=True, env=env_rb3, check=False,
+            )
+            self.assertNotEqual(p_bad_sw.returncode, 0)
+            self.assertIn("invalid PRE_VM_SWAPPINESS", p_bad_sw.stderr)
 
 
 def dataclasses_replace_path(sc: cr.ScopeInfo, new_path: Path) -> cr.ScopeInfo:
