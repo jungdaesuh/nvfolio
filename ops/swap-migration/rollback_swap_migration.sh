@@ -207,6 +207,8 @@ state_orig_swapfile_gib="$(read_state_env_key "$state_env" ORIG_SWAPFILE_GIB "")
 pre_vm_swappiness="$(read_state_env_key "$state_env" PRE_VM_SWAPPINESS "")"
 pre_vm_page_cluster="$(read_state_env_key "$state_env" PRE_VM_PAGE_CLUSTER "")"
 pre_vm_compaction="$(read_state_env_key "$state_env" PRE_VM_COMPACTION_PROACTIVENESS "")"
+pre_vm_wm_boost="$(read_state_env_key "$state_env" PRE_VM_WATERMARK_BOOST_FACTOR "")"
+pre_vm_wm_scale="$(read_state_env_key "$state_env" PRE_VM_WATERMARK_SCALE_FACTOR "")"
 validate_state_env_values "$state_env"
 if (( ORIG_SWAPFILE_GIB_EXPLICIT == 0 )) && [[ -n "$state_orig_swapfile_gib" ]]; then
     ORIG_SWAPFILE_GIB="$state_orig_swapfile_gib"
@@ -377,6 +379,8 @@ if [[ -n "$pre_vm_page_cluster" ]]; then run_cmd sysctl -w "vm.page-cluster=${pr
 if [[ -n "$pre_vm_compaction" ]] && (( ALLOW_DEFAULT_COMPACTION == 1 || 10#$pre_vm_compaction == 0 )); then
     run_cmd sysctl -w "vm.compaction_proactiveness=${pre_vm_compaction}"
 fi
+if [[ -n "$pre_vm_wm_boost" ]]; then run_cmd sysctl -w "vm.watermark_boost_factor=${pre_vm_wm_boost}"; fi
+if [[ -n "$pre_vm_wm_scale" ]]; then run_cmd sysctl -w "vm.watermark_scale_factor=${pre_vm_wm_scale}"; fi
 verify_compaction_preserved
 if unit_exists earlyoom.service; then run_cmd systemctl try-restart earlyoom.service; fi
 

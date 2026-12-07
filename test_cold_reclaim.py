@@ -3094,7 +3094,11 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
                 ["bash", str(sb_apply3), "--partuuid", test_uuid, "--backup-root", str(root3 / "bk_a"), "--dry-run"],
                 capture_output=True, text=True, env=env_apply3, check=True,
             )
-            for key in ("ORIG_SWAPFILE_GIB=", "PRE_VM_SWAPPINESS=", "PRE_VM_PAGE_CLUSTER=", "PRE_VM_COMPACTION_PROACTIVENESS="):
+            for key in (
+                "ORIG_SWAPFILE_GIB=", "PRE_VM_SWAPPINESS=", "PRE_VM_PAGE_CLUSTER=",
+                "PRE_VM_COMPACTION_PROACTIVENESS=", "PRE_VM_WATERMARK_BOOST_FACTOR=",
+                "PRE_VM_WATERMARK_SCALE_FACTOR=",
+            ):
                 self.assertIn(key, p_a3.stdout, f"apply dry-run state.env missing {key}")
 
             sb_rb3, env_rb3 = self._build_swap_migration_sandbox(
@@ -3107,7 +3111,9 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
                 "PRE_ZSWAP_ENABLED=N\nPRE_MTHP_64K_ENABLED=never\nPRE_SWAPFILE_UNIT_EXISTED=0\n"
                 "PRE_ZRAM_WB_TIMER_ACTIVE=0\nHAD_99_ZRAM_CONF=0\nHAD_ZRAM_GENERATOR_CONF=0\n"
                 "PRE_ZRAM0_EXISTED=1\nSWAPFILE_UNIT=swapfile.swap\nSWAPFILE_PATH=/swapfile\n"
-                "ORIG_SWAPFILE_GIB=48\nPRE_VM_SWAPPINESS=42\nPRE_VM_PAGE_CLUSTER=2\nPRE_VM_COMPACTION_PROACTIVENESS=0\n"
+                "ORIG_SWAPFILE_GIB=48\nPRE_VM_SWAPPINESS=42\nPRE_VM_PAGE_CLUSTER=2\n"
+                "PRE_VM_COMPACTION_PROACTIVENESS=0\nPRE_VM_WATERMARK_BOOST_FACTOR=15000\n"
+                "PRE_VM_WATERMARK_SCALE_FACTOR=10\n"
             )
             p_r3 = subprocess.run(
                 ["bash", str(sb_rb3), "--partuuid", test_uuid, "--backup-root", str(root3 / "bk_r"), "--dry-run"],
@@ -3117,6 +3123,8 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             self.assertIn("[DRY-RUN] sysctl -w vm.swappiness=42", p_r3.stdout)
             self.assertIn("[DRY-RUN] sysctl -w vm.page-cluster=2", p_r3.stdout)
             self.assertIn("[DRY-RUN] sysctl -w vm.compaction_proactiveness=0", p_r3.stdout)
+            self.assertIn("[DRY-RUN] sysctl -w vm.watermark_boost_factor=15000", p_r3.stdout)
+            self.assertIn("[DRY-RUN] sysctl -w vm.watermark_scale_factor=10", p_r3.stdout)
 
             # Explicit CLI --orig-swapfile-gib overrides recorded state.env value.
             p_r3_ov = subprocess.run(

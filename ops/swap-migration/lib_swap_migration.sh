@@ -352,6 +352,12 @@ validate_state_env_values() {
     if [[ -n "${pre_vm_compaction:-}" ]] && { [[ ! "$pre_vm_compaction" =~ ^[0-9]{1,3}$ ]] || (( 10#$pre_vm_compaction > 100 )); }; then
         die "invalid PRE_VM_COMPACTION_PROACTIVENESS=${pre_vm_compaction} in ${state_env}"
     fi
+    if [[ -n "${pre_vm_wm_boost:-}" ]] && { [[ ! "$pre_vm_wm_boost" =~ ^[0-9]{1,6}$ ]] || (( 10#$pre_vm_wm_boost > 100000 )); }; then
+        die "invalid PRE_VM_WATERMARK_BOOST_FACTOR=${pre_vm_wm_boost} in ${state_env}"
+    fi
+    if [[ -n "${pre_vm_wm_scale:-}" ]] && { [[ ! "$pre_vm_wm_scale" =~ ^[0-9]{1,4}$ ]] || (( 10#$pre_vm_wm_scale < 1 || 10#$pre_vm_wm_scale > 1000 )); }; then
+        die "invalid PRE_VM_WATERMARK_SCALE_FACTOR=${pre_vm_wm_scale} in ${state_env}"
+    fi
 }
 
 verify_zram0_backing_dev() {

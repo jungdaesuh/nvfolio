@@ -188,6 +188,8 @@ fi
 pre_vm_swappiness="$(sysctl -n vm.swappiness 2>/dev/null || true)"
 pre_vm_page_cluster="$(sysctl -n vm.page-cluster 2>/dev/null || true)"
 pre_vm_compaction="$compaction"
+pre_vm_wm_boost="$(sysctl -n vm.watermark_boost_factor 2>/dev/null || true)"
+pre_vm_wm_scale="$(sysctl -n vm.watermark_scale_factor 2>/dev/null || true)"
 echo "  zswap params: enabled=${pre_zswap_enabled} compressor=${pre_zswap_compressor:-N/A} zpool=${pre_zswap_zpool:-N/A} max_pool_percent=${pre_zswap_max_pool_pct:-N/A} shrinker=${pre_zswap_shrinker:-N/A} | mthp_64k=${pre_mthp_64k}"
 earlyoom_args=""
 if [[ -r /etc/default/earlyoom ]]; then earlyoom_args="$(grep -E '^EARLYOOM_ARGS=' /etc/default/earlyoom || true)"; fi
@@ -221,6 +223,8 @@ ORIG_SWAPFILE_GIB=${pre_swapfile_gib}
 PRE_VM_SWAPPINESS=${pre_vm_swappiness}
 PRE_VM_PAGE_CLUSTER=${pre_vm_page_cluster}
 PRE_VM_COMPACTION_PROACTIVENESS=${pre_vm_compaction}
+PRE_VM_WATERMARK_BOOST_FACTOR=${pre_vm_wm_boost}
+PRE_VM_WATERMARK_SCALE_FACTOR=${pre_vm_wm_scale}
 EOF
 if [[ ! -L "${BACKUP_ROOT}/original" && ! -e "${BACKUP_ROOT}/original" ]]; then run_cmd ln -s "$(basename "$BACKUP_DIR")" "${BACKUP_ROOT}/original"; fi
 run_cmd ln -sfn "$(basename "$BACKUP_DIR")" "${BACKUP_ROOT}/latest"
