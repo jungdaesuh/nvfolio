@@ -22,7 +22,7 @@
 - **Managed VRAM Folio Pool (`vram_pool_pages > 0`):**
   - `nvfolio_cuda_pool_warm`, `nvfolio_cuda_pool_prefetch_async`
   - `nvfolio_cuda_pool_acquire`, `nvfolio_cuda_pool_mark_dirty`, `nvfolio_cuda_pool_release`, `nvfolio_cuda_pool_release_on_stream`, `nvfolio_cuda_pool_flush`
-  - **Stream-ordering contract:** `nvfolio_cuda_pool_release` tracks per-slot completion on the default CUDA stream (and ordinary blocking streams). Callers launching kernels on non-blocking streams (`cudaStreamNonBlocking`) must either synchronize the stream first or call `nvfolio_cuda_pool_release_on_stream(ctx, page_idx, stream)` so slot reuse and dirty writeback wait on that slot's stream without stalling unrelated slots.
+  - **Stream-ordering contract:** `nvfolio_cuda_pool_release` tracks per-slot completion on the legacy default CUDA stream (and ordinary blocking streams). Callers launching kernels on non-blocking streams (`cudaStreamNonBlocking`) or `cudaStreamPerThread` (including `--default-stream per-thread` builds) must either synchronize the stream first or call `nvfolio_cuda_pool_release_on_stream(ctx, page_idx, stream)` so slot reuse and dirty writeback wait on that slot's physical stream (keyed by `cudaStreamGetId`) without stalling unrelated slots. Because `libnvfolio_cuda.a` is built in legacy default-stream mode, `--default-stream per-thread` callers must pass explicit `cudaStreamPerThread` rather than literal `(cudaStream_t)0`.
 
 ## Build & Verification
 

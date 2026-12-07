@@ -6,6 +6,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,9 +65,9 @@ static void make_test_path(char *buf, size_t len, const char *dir, const char *t
 
 /* ---------- GPU Kernels ---------- */
 
-__device__ __forceinline__ uint64_t expected_word(uint64_t page_idx,
-                                                  uint64_t word_idx,
-                                                  uint64_t gen) {
+__host__ __device__ __forceinline__ uint64_t expected_word(uint64_t page_idx,
+                                                           uint64_t word_idx,
+                                                           uint64_t gen) {
     uint64_t x = (page_idx + 1ULL) * 0x9e3779b97f4a7c15ULL;
     x ^= (word_idx + 0x517cc1b727220a95ULL) * 0xbf58476d1ce4e5b9ULL;
     x ^= (gen + 0x94d049bb133111ebULL) * 0x94d049bb133111ebULL;
@@ -2072,6 +2073,566 @@ static void test_17_n1_per_slot_release_no_hol_stall(const char *test_dir) {
            max_reuse_s * 1e3, max_plain_s * 1e3);
 }
 
+/* ---------- Test 18 (N5 + N6 + N7): Per-Thread Stream ID, Dirty Eviction Stream-0 Isolation, Concurrent Flush ---------- */
+
+__global__ static void timed_verify_ns_kernel(const uint64_t *buf, size_t n_words, uint64_t page_idx,
+                                              uint64_t gen, uint64_t wait_ns, unsigned long long *errs) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_words) return;
+    uint64_t t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    uint64_t now = t0;
+    while (now - t0 < wait_ns) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    }
+    uint64_t got = buf[idx];
+    uint64_t exp = expected_word(page_idx, idx, gen);
+    if (got != exp) {
+        atomicAdd(errs, 1ULL);
+    }
+}
+
+__global__ static void delayed_fill_ns_kernel(uint64_t *buf, size_t n_words, uint64_t page_idx,
+                                              uint64_t gen, uint64_t wait_ns) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_words) return;
+    uint64_t t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    uint64_t now = t0;
+    while (now - t0 < wait_ns) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    }
+    buf[idx] = expected_word(page_idx, idx, gen);
+}
+
+typedef struct {
+    nvfolio_cuda_t *ctx;
+    cudaStream_t st;
+    uint64_t delay_ns;
+    unsigned long long *d_errs;
+    sem_t *post_after_release;
+    sem_t *wait_before_sync;
+    int rc;
+} n5_reader_arg_t;
+
+static void *n5_per_thread_reader(void *p) {
+    n5_reader_arg_t *a = (n5_reader_arg_t *)p;
+    const size_t page_size = 65536u;
+    const size_t n_words = page_size / sizeof(uint64_t);
+    void *pp = NULL;
+    CHECK_CUDA(cudaMemsetAsync(a->d_errs, 0, sizeof(*a->d_errs), a->st));
+    a->rc = nvfolio_cuda_pool_acquire(a->ctx, 0, 0, &pp);
+    if (a->rc == 0) {
+        timed_verify_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, a->st>>>(
+            (const uint64_t *)pp, n_words, 0, 180ULL, a->delay_ns, a->d_errs);
+        CHECK_CUDA(cudaGetLastError());
+        a->rc = nvfolio_cuda_pool_release_on_stream(a->ctx, 0, a->st);
+    }
+    if (!a->wait_before_sync) CHECK_CUDA(cudaStreamSynchronize(a->st));
+    sem_post(a->post_after_release);
+    if (a->wait_before_sync) {
+        sem_wait(a->wait_before_sync);
+        CHECK_CUDA(cudaStreamSynchronize(a->st));
+    }
+    return NULL;
+}
+
+typedef struct {
+    nvfolio_cuda_t *ctx;
+    const char *path;
+    size_t page_size;
+    int rc;
+    double elapsed_s;
+    uint64_t got_w0;
+    uint64_t got_wlast;
+    int pread_ok;
+} n6_flush_arg_t;
+
+static void *n6_flush_worker(void *p) {
+    n6_flush_arg_t *a = (n6_flush_arg_t *)p;
+    double t0 = now_sec();
+    a->rc = nvfolio_cuda_pool_flush(a->ctx);
+    a->elapsed_s = now_sec() - t0;
+    a->pread_ok = 0;
+    a->got_w0 = 0;
+    a->got_wlast = 0;
+    int fd = open(a->path, O_RDONLY);
+    if (fd >= 0) {
+        uint64_t w0 = 0, wl = 0;
+        ssize_t r0 = pread(fd, &w0, sizeof(w0), 0);
+        ssize_t rl = pread(fd, &wl, sizeof(wl), (off_t)(a->page_size - sizeof(wl)));
+        close(fd);
+        if (r0 == (ssize_t)sizeof(w0) && rl == (ssize_t)sizeof(wl)) {
+            a->got_w0 = w0;
+            a->got_wlast = wl;
+            a->pread_ok = 1;
+        }
+    }
+    return NULL;
+}
+
+static void test_18_n5_n6_n7_stream_id_flush_and_dirty_isolation(const char *test_dir) {
+    const size_t page_size = 65536u;
+    const size_t n_words = page_size / sizeof(uint64_t);
+
+    /* Part A (N5): Two threads releasing page 0 on cudaStreamPerThread (identical handle, distinct streams). */
+    {
+        char path[512];
+        make_test_path(path, sizeof(path), test_dir, "t18_n5_per_thread");
+        nvfolio_cuda_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.backing_path = path;
+        cfg.num_pages = 2;
+        cfg.page_size = page_size;
+        cfg.vram_pool_pages = 1;
+        cfg.staging_slots = 4;
+        cfg.queue_depth = 16;
+        cfg.unlink_on_close = 1;
+
+        nvfolio_cuda_t *ctx = NULL;
+        CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T18-A create failed");
+
+        uint64_t *d_seed = NULL;
+        unsigned long long *d_errs1 = NULL, *d_errs2 = NULL;
+        CHECK_CUDA(cudaMalloc((void **)&d_seed, 2 * page_size));
+        CHECK_CUDA(cudaMalloc((void **)&d_errs1, sizeof(*d_errs1)));
+        CHECK_CUDA(cudaMalloc((void **)&d_errs2, sizeof(*d_errs2)));
+
+        launch_fill(d_seed, 2, page_size, 0, 180ULL, (cudaStream_t)0);
+        nvfolio_cuda_xfer_t sxf[2] = {{0, d_seed}, {1, (uint8_t *)d_seed + page_size}};
+        nvfolio_cuda_batch_t *bs = NULL;
+        CHECK_COND(nvfolio_cuda_submit_store(ctx, sxf, 2, &bs) == 0, "T18-A seed store failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, bs) == 0, "T18-A seed wait failed");
+        nvfolio_cuda_release_batch(ctx, bs);
+
+        /* Warm up kernel module before timed check so lazy load cannot mask a race. */
+        timed_verify_ns_kernel<<<1, 1>>>((const uint64_t *)d_seed, 0, 0, 0ULL, 0ULL, d_errs1);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        for (int round = 0; round < 3; round++) {
+            sem_t t1_rel, t2_rel, main_done;
+            sem_init(&t1_rel, 0, 0);
+            sem_init(&t2_rel, 0, 0);
+            sem_init(&main_done, 0, 0);
+            n5_reader_arg_t a1 = {ctx, cudaStreamPerThread, 150000000ULL, d_errs1, &t1_rel, &main_done, -1};
+            n5_reader_arg_t a2 = {ctx, cudaStreamPerThread, 0ULL, d_errs2, &t2_rel, NULL, -1};
+            pthread_t th1, th2;
+            CHECK_COND(pthread_create(&th1, NULL, n5_per_thread_reader, &a1) == 0, "T18-A th1 failed");
+            sem_wait(&t1_rel);
+            CHECK_COND(pthread_create(&th2, NULL, n5_per_thread_reader, &a2) == 0, "T18-A th2 failed");
+            sem_wait(&t2_rel);
+
+            void *p1 = NULL;
+            double t0 = now_sec();
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &p1) == 0 && p1 != NULL, "T18-A acquire(1) failed");
+            double t_reuse = now_sec() - t0;
+            sem_post(&main_done);
+            pthread_join(th1, NULL);
+            pthread_join(th2, NULL);
+
+            unsigned long long e1 = 0, e2 = 0;
+            CHECK_CUDA(cudaMemcpy(&e1, d_errs1, sizeof(e1), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(&e2, d_errs2, sizeof(e2), cudaMemcpyDeviceToHost));
+            CHECK_COND(a1.rc == 0 && a2.rc == 0 && e1 == 0ULL && e2 == 0ULL,
+                       "T18-A FAIL (round=%d): cudaStreamPerThread alias clobbered reader (e1=%llu e2=%llu reuse=%.3fs)",
+                       round, e1, e2, t_reuse);
+            CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "T18-A release(1) failed");
+            sem_destroy(&t1_rel);
+            sem_destroy(&t2_rel);
+            sem_destroy(&main_done);
+        }
+
+        /* Asymmetric slow-then-fast destroyed-stream ABA regression (catches pointer-reuse overwrite on old code). */
+        CHECK_CUDA(cudaMemset(d_errs1, 0, sizeof(*d_errs1)));
+        CHECK_CUDA(cudaMemset(d_errs2, 0, sizeof(*d_errs2)));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        {
+            cudaStream_t tmp_st0 = NULL, tmp_st1 = NULL;
+            void *p0a = NULL, *p0b = NULL, *p1a = NULL;
+            CHECK_CUDA(cudaStreamCreateWithFlags(&tmp_st0, cudaStreamNonBlocking));
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0a) == 0, "T18-A aba0 acquire(0) failed");
+            timed_verify_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, tmp_st0>>>(
+                (const uint64_t *)p0a, n_words, 0, 180ULL, 150000000ULL, d_errs1);
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, tmp_st0) == 0, "T18-A aba0 release failed");
+            CHECK_CUDA(cudaStreamDestroy(tmp_st0));
+
+            CHECK_CUDA(cudaStreamCreateWithFlags(&tmp_st1, cudaStreamNonBlocking));
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0b) == 0, "T18-A aba1 acquire(0) failed");
+            timed_verify_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, tmp_st1>>>(
+                (const uint64_t *)p0b, n_words, 0, 180ULL, 0ULL, d_errs2);
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, tmp_st1) == 0, "T18-A aba1 release failed");
+            CHECK_CUDA(cudaStreamSynchronize(tmp_st1));
+            CHECK_CUDA(cudaStreamDestroy(tmp_st1));
+
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &p1a) == 0, "T18-A aba refill(1) failed");
+            CHECK_CUDA(cudaDeviceSynchronize());
+            unsigned long long e_aba1 = 0, e_aba2 = 0;
+            CHECK_CUDA(cudaMemcpy(&e_aba1, d_errs1, sizeof(e_aba1), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(&e_aba2, d_errs2, sizeof(e_aba2), cudaMemcpyDeviceToHost));
+            CHECK_COND(e_aba1 == 0ULL && e_aba2 == 0ULL,
+                       "T18-A FAIL: destroyed-stream ABA clobbered slow reader (e1=%llu e2=%llu)",
+                       e_aba1, e_aba2);
+            CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "T18-A aba release(1) failed");
+        }
+
+        /* Hot-slot completed-event reaping loop (race-free: single zero before loop + sync each completed stream). */
+        CHECK_CUDA(cudaMemset(d_errs1, 0, sizeof(*d_errs1)));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        for (int iter = 0; iter < 16; iter++) {
+            cudaStream_t tmp_st = NULL;
+            CHECK_CUDA(cudaStreamCreateWithFlags(&tmp_st, cudaStreamNonBlocking));
+            void *p0 = NULL;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0) == 0, "T18-A reap acquire(0) failed");
+            timed_verify_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, tmp_st>>>(
+                (const uint64_t *)p0, n_words, 0, 180ULL, 50000ULL, d_errs1);
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, tmp_st) == 0, "T18-A reap release failed");
+            CHECK_CUDA(cudaStreamSynchronize(tmp_st));
+            CHECK_CUDA(cudaStreamDestroy(tmp_st));
+        }
+        void *p1b = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &p1b) == 0, "T18-A reap refill(1) failed");
+        CHECK_CUDA(cudaDeviceSynchronize());
+        unsigned long long e_reap = 0;
+        CHECK_CUDA(cudaMemcpy(&e_reap, d_errs1, sizeof(e_reap), cudaMemcpyDeviceToHost));
+        CHECK_COND(e_reap == 0ULL, "T18-A FAIL: hot-slot reaping clobbered reader (%llu errs)", e_reap);
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "T18-A reap release(1) failed");
+
+        CHECK_CUDA(cudaFree(d_errs2));
+        CHECK_CUDA(cudaFree(d_errs1));
+        CHECK_CUDA(cudaFree(d_seed));
+        nvfolio_cuda_destroy(ctx);
+    }
+
+    /* Part B (N6): Two concurrent pool_flush() calls while a delayed writer kernel is in flight on non-blocking stream. */
+    {
+        char path[512];
+        make_test_path(path, sizeof(path), test_dir, "t18_n6_conc_flush");
+        unlink(path);
+        nvfolio_cuda_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.backing_path = path;
+        cfg.num_pages = 2;
+        cfg.page_size = page_size;
+        cfg.vram_pool_pages = 1;
+        cfg.staging_slots = 4;
+        cfg.queue_depth = 16;
+        cfg.unlink_on_close = 0;
+
+        nvfolio_cuda_t *ctx = NULL;
+        CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T18-B create failed");
+
+        unsigned long long *d_errs = NULL;
+        CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+        cudaStream_t sw = NULL;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&sw, cudaStreamNonBlocking));
+
+        /* Warm up delayed_fill_ns_kernel. */
+        void *p0 = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 1, &p0) == 0, "T18-B warmup acquire failed");
+        delayed_fill_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, sw>>>(
+            (uint64_t *)p0, n_words, 0, 181ULL, 10000ULL);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, sw) == 0, "T18-B warmup release failed");
+        CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "T18-B warmup flush failed");
+
+        for (int round = 0; round < 4; round++) {
+            uint64_t gen = 182ULL + (uint64_t)round;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 1, &p0) == 0, "T18-B acquire(0) failed");
+            /* Launch 80 ms delayed writer on sw, release immediately, then race two concurrent pool_flush() threads. */
+            delayed_fill_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, sw>>>(
+                (uint64_t *)p0, n_words, 0, gen, 80000000ULL);
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, sw) == 0, "T18-B release(0, sw) failed");
+
+            n6_flush_arg_t f1 = {ctx, path, page_size, -1, 0.0, 0ULL, 0ULL, 0};
+            n6_flush_arg_t f2 = {ctx, path, page_size, -1, 0.0, 0ULL, 0ULL, 0};
+            pthread_t tf1, tf2;
+            CHECK_COND(pthread_create(&tf1, NULL, n6_flush_worker, &f1) == 0, "T18-B tf1 failed");
+            CHECK_COND(pthread_create(&tf2, NULL, n6_flush_worker, &f2) == 0, "T18-B tf2 failed");
+            pthread_join(tf1, NULL);
+            pthread_join(tf2, NULL);
+            uint64_t exp_w0 = expected_word(0, 0, gen);
+            uint64_t exp_wl = expected_word(0, n_words - 1u, gen);
+            CHECK_COND(f1.rc == 0 && f2.rc == 0, "T18-B flush rc failed (%d/%d)", f1.rc, f2.rc);
+            CHECK_COND(f1.elapsed_s >= 0.05 && f2.elapsed_s >= 0.05,
+                       "T18-B FAIL (round=%d): flusher returned before 80ms writer completed (f1=%.3fs f2=%.3fs)",
+                       round, f1.elapsed_s, f2.elapsed_s);
+            CHECK_COND(f1.pread_ok && f2.pread_ok &&
+                       f1.got_w0 == exp_w0 && f1.got_wlast == exp_wl &&
+                       f2.got_w0 == exp_w0 && f2.got_wlast == exp_wl,
+                       "T18-B FAIL (round=%d): flusher observed stale/torn NVMe upon return "
+                       "(f1=%d/%#llx/%#llx f2=%d/%#llx/%#llx exp=%#llx/%#llx)",
+                       round, f1.pread_ok, (unsigned long long)f1.got_w0, (unsigned long long)f1.got_wlast,
+                       f2.pread_ok, (unsigned long long)f2.got_w0, (unsigned long long)f2.got_wlast,
+                       (unsigned long long)exp_w0, (unsigned long long)exp_wl);
+
+            /* Force clean eviction by acquiring page 1, then reload page 0 from NVMe and verify exact gen. */
+            void *p1 = NULL;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &p1) == 0, "T18-B evict via acquire(1) failed");
+            CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == 0, "T18-B release(1) failed");
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0) == 0, "T18-B reload(0) failed");
+            CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+            launch_verify((const uint64_t *)p0, 1, page_size, 0, gen, d_errs, (cudaStream_t)0);
+            unsigned long long h_errs = 0;
+            CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+            CHECK_COND(h_errs == 0ULL, "T18-B FAIL (round=%d): concurrent flush wrote stale/torn data (%llu errs)",
+                       round, h_errs);
+            CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "T18-B release(0) failed");
+        }
+
+        CHECK_CUDA(cudaStreamDestroy(sw));
+        CHECK_CUDA(cudaFree(d_errs));
+        nvfolio_cuda_destroy(ctx);
+        unlink(path);
+    }
+
+    /* Part C (N7): Dirty eviction of a non-blocking stream slot must NOT stall behind a 300ms job on Stream 0. */
+    {
+        char path[512];
+        make_test_path(path, sizeof(path), test_dir, "t18_n7_dirty_stream0");
+        nvfolio_cuda_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.backing_path = path;
+        cfg.num_pages = 3;
+        cfg.page_size = page_size;
+        cfg.vram_pool_pages = 2;
+        cfg.staging_slots = 4;
+        cfg.queue_depth = 16;
+        cfg.unlink_on_close = 1;
+
+        nvfolio_cuda_t *ctx = NULL;
+        CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T18-C create failed");
+
+        unsigned long long *d_sink = NULL;
+        CHECK_CUDA(cudaMalloc((void **)&d_sink, sizeof(*d_sink)));
+        cudaStream_t sb = NULL;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&sb, cudaStreamNonBlocking));
+
+        /* Warm up kernels before timing. */
+        void *p0 = NULL, *p1 = NULL, *p0b = NULL, *p2 = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0) == 0, "T18-C warm acquire(0) failed");
+        long_reader_ns_kernel<<<1, 1>>>((const uint64_t *)p0, 10000ULL, d_sink);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "T18-C warm release(0) failed");
+
+        /* Dirty page 1 on non-blocking stream sb and finish sb cleanly. */
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 1, &p1) == 0, "T18-C acquire(1,w) failed");
+        launch_fill((uint64_t *)p1, 1, page_size, 1, 189ULL, sb);
+        CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 1, sb) == 0, "T18-C release(1,sb) failed");
+        CHECK_CUDA(cudaStreamSynchronize(sb));
+
+        /* Launch 300ms job on default Stream 0 reading page 0 (also makes page 0 MRU so page 1 is LRU victim). */
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0b) == 0, "T18-C acquire(0) failed");
+        long_reader_ns_kernel<<<1, 1, 0, (cudaStream_t)0>>>((const uint64_t *)p0b, 300000000ULL, d_sink);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "T18-C release(0,s0) failed");
+
+        /* Evict dirty page 1 to load page 2: MUST NOT stall behind Stream 0's 300ms job! */
+        double t0 = now_sec();
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 2, 0, &p2) == 0 && p2 == p1,
+                   "T18-C acquire(2) failed or did not evict dirty page 1");
+        double dirty_evict_s = now_sec() - t0;
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 2) == 0, "T18-C release(2) failed");
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_COND(dirty_evict_s < 0.12,
+                   "T18-C FAIL: dirty non-blocking-stream eviction stalled behind Stream 0 (%.3f s)",
+                   dirty_evict_s);
+
+        CHECK_CUDA(cudaStreamDestroy(sb));
+        CHECK_CUDA(cudaFree(d_sink));
+        nvfolio_cuda_destroy(ctx);
+        printf("[PASS] Test 18 (N5+N6+N7): cudaStreamPerThread ID isolation, concurrent flush serialization, "
+               "and dirty eviction Stream-0 isolation (dirty_evict=%.1f ms)\n", dirty_evict_s * 1e3);
+    }
+}
+
+/* ---------- Test 19 (Stateful Property Fuzzer with Independent Host Reference Oracle) ---------- */
+
+static uint64_t prop_splitmix64(uint64_t *state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static void test_19_stateful_property_fuzzer(const char *test_dir) {
+    const size_t page_size = 65536u;
+    const size_t n_words = page_size / sizeof(uint64_t);
+    const uint64_t num_pages = 6;
+    const uint64_t pool_slots = 2;
+
+    char path[512];
+    make_test_path(path, sizeof(path), test_dir, "t19_prop_fuzz");
+    unlink(path);
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = path;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = pool_slots;
+    cfg.staging_slots = 4;
+    cfg.queue_depth = 16;
+    cfg.unlink_on_close = 0;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T19 create failed");
+
+    /* Independent host reference oracle tracking ground-truth generation of every page. */
+    uint64_t oracle_gen[6];
+    uint64_t *d_seed = NULL;
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_seed, num_pages * page_size));
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    nvfolio_cuda_xfer_t sxf[6];
+    for (uint64_t p = 0; p < num_pages; p++) {
+        oracle_gen[p] = 1000ULL + p;
+        launch_fill((uint64_t *)((uint8_t *)d_seed + (size_t)p * page_size), 1, page_size, p,
+                    oracle_gen[p], (cudaStream_t)0);
+        sxf[p].page_idx = p;
+        sxf[p].dev_ptr = (uint8_t *)d_seed + (size_t)p * page_size;
+    }
+    nvfolio_cuda_batch_t *bs = NULL;
+    CHECK_COND(nvfolio_cuda_submit_store(ctx, sxf, num_pages, &bs) == 0, "T19 seed store failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, bs) == 0, "T19 seed wait failed");
+    nvfolio_cuda_release_batch(ctx, bs);
+
+    cudaStream_t s_nb1 = NULL, s_nb2 = NULL, s_blk = NULL;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&s_nb1, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&s_nb2, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreate(&s_blk));
+    cudaStream_t stream_table[5] = {(cudaStream_t)0, cudaStreamLegacy, cudaStreamPerThread, s_nb1, s_nb2};
+    /* Per-page caller-side write-completion event orders cross-stream cache hits on a resident page
+     * (per API contract), while leaving all slot eviction, slot reuse, and writeback fencing to nvfolio_cuda. */
+    cudaEvent_t last_wr_ev[6];
+    int has_wr_ev[6] = {0, 0, 0, 0, 0, 0};
+    for (uint64_t p = 0; p < num_pages; p++) {
+        CHECK_CUDA(cudaEventCreateWithFlags(&last_wr_ev[p], cudaEventDisableTiming));
+    }
+
+    uint64_t rng = 0x20261207c0defaceULL;
+    uint64_t next_gen = 2000ULL;
+    uint64_t ops_read = 0, ops_write = 0, ops_flush = 0, ops_warm = 0, ops_aba_pinned_flush = 0;
+
+    for (int step = 0; step < 120; step++) {
+        uint64_t r = prop_splitmix64(&rng);
+        uint64_t op = r % 10ULL;
+        uint64_t pg = (r >> 8) % num_pages;
+        cudaStream_t st = stream_table[(r >> 16) % 5ULL];
+
+        if (op <= 3ULL) {
+            /* Async read on random stream (including cudaStreamPerThread and non-blocking), immediate release. */
+            void *ptr = NULL;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, pg, 0, &ptr) == 0 && ptr != NULL,
+                       "T19 step=%d acquire read(%llu) failed", step, (unsigned long long)pg);
+            if (has_wr_ev[pg]) CHECK_CUDA(cudaStreamWaitEvent(st, last_wr_ev[pg], 0));
+            CHECK_CUDA(cudaMemsetAsync(d_errs, 0, sizeof(*d_errs), st));
+            timed_verify_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, st>>>(
+                (const uint64_t *)ptr, n_words, pg, oracle_gen[pg], 200000ULL, d_errs);
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, pg, st) == 0,
+                       "T19 step=%d release read(%llu) failed", step, (unsigned long long)pg);
+            /* Immediately force reuse on another page before synchronizing st! */
+            uint64_t pg2 = (pg + 1ULL + ((r >> 24) % (num_pages - 1ULL))) % num_pages;
+            void *ptr2 = NULL;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, pg2, 0, &ptr2) == 0, "T19 step=%d force reuse failed", step);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            unsigned long long h_errs = 0;
+            CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+            CHECK_COND(h_errs == 0ULL, "T19 FAIL step=%d read(%llu) clobbered (%llu errs)",
+                       step, (unsigned long long)pg, h_errs);
+            CHECK_COND(nvfolio_cuda_pool_release(ctx, pg2) == 0, "T19 step=%d release reuse failed", step);
+            ops_read++;
+        } else if (op <= 6ULL) {
+            /* Async write on random stream (optionally ephemeral destroyed stream), update oracle. */
+            int ephemeral = ((r >> 32) & 1ULL) != 0ULL;
+            cudaStream_t wst = st;
+            if (ephemeral) CHECK_CUDA(cudaStreamCreateWithFlags(&wst, cudaStreamNonBlocking));
+            void *ptr = NULL;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, pg, 1, &ptr) == 0 && ptr != NULL,
+                       "T19 step=%d acquire write(%llu) failed", step, (unsigned long long)pg);
+            if (has_wr_ev[pg]) CHECK_CUDA(cudaStreamWaitEvent(wst, last_wr_ev[pg], 0));
+            uint64_t g = next_gen++;
+            delayed_fill_ns_kernel<<<(unsigned)((n_words + 255u) / 256u), 256, 0, wst>>>(
+                (uint64_t *)ptr, n_words, pg, g, 150000ULL);
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_CUDA(cudaEventRecord(last_wr_ev[pg], wst));
+            has_wr_ev[pg] = 1;
+            oracle_gen[pg] = g;
+            CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, pg, wst) == 0,
+                       "T19 step=%d release write(%llu) failed", step, (unsigned long long)pg);
+            if (ephemeral) CHECK_CUDA(cudaStreamDestroy(wst));
+            ops_write++;
+        } else if (op == 7ULL) {
+            /* ABA pinned write -> flush -> second write without releasing -> release -> evict. */
+            void *ptr = NULL;
+            CHECK_COND(nvfolio_cuda_pool_acquire(ctx, pg, 1, &ptr) == 0, "T19 aba acquire failed");
+            if (has_wr_ev[pg]) CHECK_CUDA(cudaStreamWaitEvent(s_blk, last_wr_ev[pg], 0));
+            uint64_t g1 = next_gen++;
+            launch_fill((uint64_t *)ptr, 1, page_size, pg, g1, s_blk);
+            CHECK_CUDA(cudaStreamSynchronize(s_blk));
+            CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "T19 aba flush while pinned failed");
+            uint64_t g2 = next_gen++;
+            launch_fill((uint64_t *)ptr, 1, page_size, pg, g2, s_nb1);
+            CHECK_CUDA(cudaEventRecord(last_wr_ev[pg], s_nb1));
+            has_wr_ev[pg] = 1;
+            oracle_gen[pg] = g2;
+            CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, pg, s_nb1) == 0, "T19 aba release failed");
+            ops_aba_pinned_flush++;
+        } else if (op == 8ULL) {
+            CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "T19 step=%d flush failed", step);
+            ops_flush++;
+        } else {
+            uint64_t wpages[2] = {pg, (pg + 2ULL) % num_pages};
+            CHECK_COND(nvfolio_cuda_pool_warm(ctx, wpages, 2) == 0, "T19 step=%d warm failed", step);
+            ops_warm++;
+        }
+    }
+
+    CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "T19 final flush failed");
+    for (uint64_t p = 0; p < num_pages; p++) {
+        CHECK_CUDA(cudaEventDestroy(last_wr_ev[p]));
+    }
+    nvfolio_cuda_destroy(ctx);
+
+    /* Reopen backing file cold and verify ALL 6 pages match independent host reference oracle byte-for-byte! */
+    ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T19 reopen failed");
+    for (uint64_t p = 0; p < num_pages; p++) {
+        void *ptr = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, p, 0, &ptr) == 0 && ptr != NULL,
+                   "T19 verify acquire(%llu) failed", (unsigned long long)p);
+        CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+        launch_verify((const uint64_t *)ptr, 1, page_size, p, oracle_gen[p], d_errs, (cudaStream_t)0);
+        unsigned long long h_errs = 0;
+        CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+        CHECK_COND(h_errs == 0ULL, "T19 FAIL: reopened page %llu diverged from oracle gen=%llu (%llu errs)",
+                   (unsigned long long)p, (unsigned long long)oracle_gen[p], h_errs);
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, p) == 0, "T19 verify release(%llu) failed", (unsigned long long)p);
+    }
+
+    nvfolio_cuda_stats_t st_final;
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_final) == 0, "T19 stats failed");
+    CHECK_COND(st_final.io_errors == 0 && st_final.cuda_errors == 0,
+               "T19 unexpected errors: io=%llu cuda=%llu",
+               (unsigned long long)st_final.io_errors, (unsigned long long)st_final.cuda_errors);
+
+    CHECK_CUDA(cudaStreamDestroy(s_blk));
+    CHECK_CUDA(cudaStreamDestroy(s_nb2));
+    CHECK_CUDA(cudaStreamDestroy(s_nb1));
+    CHECK_CUDA(cudaFree(d_errs));
+    CHECK_CUDA(cudaFree(d_seed));
+    nvfolio_cuda_destroy(ctx);
+    unlink(path);
+    printf("[PASS] Test 19 (Property Fuzzer): 120 stateful ops verified against independent oracle on reopen "
+           "(rd=%" PRIu64 " wr=%" PRIu64 " fl=%" PRIu64 " warm=%" PRIu64 " aba=%" PRIu64 ", 0 errs)\n",
+           ops_read, ops_write, ops_flush, ops_warm, ops_aba_pinned_flush);
+}
+
 int main(int argc, char **argv) {
     const char *test_dir = resolve_test_dir(argc, argv);
 
@@ -2105,6 +2666,8 @@ int main(int argc, char **argv) {
     test_15_f2_pool_flush_preserves_dirty_while_pinned(test_dir);
     test_16_f3_pool_release_orders_slot_reuse(test_dir);
     test_17_n1_per_slot_release_no_hol_stall(test_dir);
+    test_18_n5_n6_n7_stream_id_flush_and_dirty_isolation(test_dir);
+    test_19_stateful_property_fuzzer(test_dir);
 
     CHECK_CUDA(cudaDeviceReset());
     printf("ALL nvfolio-cuda TESTS PASSED\n");
