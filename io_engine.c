@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/io_uring.h>
+#include <linux/ioprio.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,7 +20,8 @@
 #define IO_ENGINE_MAX_QUEUE_DEPTH 16384u
 
 struct io_engine {
-    int ring_fd, fixed_file, ring_disabled, defer_taskrun, num_files;
+    int ring_fd, fixed_file, ring_disabled, defer_taskrun, has_ext_arg, num_files;
+    io_prio_t next_prio;
     uint32_t created_mask;
     uint32_t unlink_mask;
     int file_fds[IO_ENGINE_MAX_FILES];
@@ -149,6 +151,9 @@ int io_engine_open_striped_deferred(const char *const *paths,
     if (!(p.features & IORING_FEAT_SINGLE_MMAP) || p.cq_entries < eng->pool_size + 64u) {
         err = -EOPNOTSUPP; goto fail;
     }
+#ifdef IORING_FEAT_EXT_ARG
+    eng->has_ext_arg = (p.features & IORING_FEAT_EXT_ARG) != 0;
+#endif
 
     size_t ring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
     if (ring_sz < 4096u) ring_sz = 4096u;
@@ -344,8 +349,39 @@ static inline void commit_sqe(io_engine_t *eng) {
     eng->sq_pending++;
 }
 
+void io_engine_set_next_prio(io_engine_t *eng, io_prio_t prio) {
+    if (!eng) return;
+    if ((int)prio < (int)IO_PRIO_DEFAULT || (int)prio > (int)IO_PRIO_WRITEBACK) {
+        eng->next_prio = IO_PRIO_DEFAULT;
+        return;
+    }
+    eng->next_prio = prio;
+}
+
+static inline io_prio_t consume_next_prio(io_engine_t *eng) {
+    if (!eng) return IO_PRIO_DEFAULT;
+    io_prio_t prio = eng->next_prio;
+    eng->next_prio = IO_PRIO_DEFAULT;
+    return prio;
+}
+
+static inline uint16_t prio_to_sqe_ioprio(io_prio_t prio) {
+#ifdef IOPRIO_PRIO_VALUE
+    switch (prio) {
+    case IO_PRIO_DEMAND:    return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 0);
+    case IO_PRIO_PREFETCH:  return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4);
+    case IO_PRIO_WRITEBACK: return IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
+    case IO_PRIO_DEFAULT:
+    default:                return 0u;
+    }
+#else
+    (void)prio;
+    return 0u;
+#endif
+}
+
 static int enqueue_rw(io_engine_t *eng, uint8_t op, uint64_t pg, const void *buf,
-                      uint32_t byte_off, uint32_t len, uint64_t tag) {
+                      uint32_t byte_off, uint32_t len, uint64_t tag, io_prio_t prio) {
     if (!eng || !buf || pg >= eng->num_pages || len < 4096u || (len % 4096u) != 0 ||
         (byte_off % 4096u) != 0)
         return -EINVAL;
@@ -367,6 +403,7 @@ static int enqueue_rw(io_engine_t *eng, uint8_t op, uint64_t pg, const void *buf
     memset(sqe, 0, sizeof(*sqe));
     sqe->opcode = op;
     sqe->flags = eng->fixed_file ? IOSQE_FIXED_FILE : 0;
+    sqe->ioprio = prio_to_sqe_ioprio(prio);
     sqe->fd = eng->fixed_file ? fi : eng->file_fds[fi];
     sqe->off = file_off + (uint64_t)byte_off;
     sqe->addr = (uint64_t)(uintptr_t)buf;
@@ -376,29 +413,36 @@ static int enqueue_rw(io_engine_t *eng, uint8_t op, uint64_t pg, const void *buf
 
     if (op == IORING_OP_READ) eng->stats.reads_submitted++;
     else eng->stats.writes_submitted++;
+    if (prio == IO_PRIO_DEMAND) eng->stats.prio_demand_ops++;
+    else if (prio == IO_PRIO_PREFETCH) eng->stats.prio_prefetch_ops++;
+    else if (prio == IO_PRIO_WRITEBACK) eng->stats.prio_writeback_ops++;
     return 0;
 }
 
 int io_engine_submit_read(io_engine_t *e, uint64_t pg, int slot, uint64_t tag) {
+    io_prio_t prio = consume_next_prio(e);
     if (!e || !e->buf_base || slot < 0 || (uint32_t)slot >= e->pool_size || !e->slot_in_use[slot])
         return -EINVAL;
-    return enqueue_rw(e, IORING_OP_READ, pg, io_engine_buf_ptr(e, slot), 0u, (uint32_t)e->page_size, tag);
+    return enqueue_rw(e, IORING_OP_READ, pg, io_engine_buf_ptr(e, slot), 0u, (uint32_t)e->page_size, tag, prio);
 }
 
 int io_engine_submit_write(io_engine_t *e, uint64_t pg, int slot, uint64_t tag) {
+    io_prio_t prio = consume_next_prio(e);
     if (!e || !e->buf_base || slot < 0 || (uint32_t)slot >= e->pool_size || !e->slot_in_use[slot])
         return -EINVAL;
-    return enqueue_rw(e, IORING_OP_WRITE, pg, io_engine_buf_ptr(e, slot), 0u, (uint32_t)e->page_size, tag);
+    return enqueue_rw(e, IORING_OP_WRITE, pg, io_engine_buf_ptr(e, slot), 0u, (uint32_t)e->page_size, tag, prio);
 }
 
 int io_engine_submit_read_ext(io_engine_t *e, uint64_t pg, void *buf,
                               uint32_t byte_off, uint32_t len, uint64_t tag) {
-    return enqueue_rw(e, IORING_OP_READ, pg, buf, byte_off, len, tag);
+    io_prio_t prio = consume_next_prio(e);
+    return enqueue_rw(e, IORING_OP_READ, pg, buf, byte_off, len, tag, prio);
 }
 
 int io_engine_submit_write_ext(io_engine_t *e, uint64_t pg, const void *buf,
                                uint32_t byte_off, uint32_t len, uint64_t tag) {
-    return enqueue_rw(e, IORING_OP_WRITE, pg, buf, byte_off, len, tag);
+    io_prio_t prio = consume_next_prio(e);
+    return enqueue_rw(e, IORING_OP_WRITE, pg, buf, byte_off, len, tag, prio);
 }
 
 int io_engine_pwrite_sync(io_engine_t *eng, uint64_t pg, const void *buf,
@@ -488,6 +532,53 @@ int io_engine_wait_cqes(io_engine_t *eng, uint32_t min_complete) {
     eng->sq_pending = (*eng->sq_tail) - __atomic_load_n(eng->sq_head, __ATOMIC_ACQUIRE);
     if (rc < 0) return -saved_errno;
     return rc;
+}
+
+int io_engine_wait_cqes_timeout(io_engine_t *eng, uint32_t min_complete, uint32_t timeout_us) {
+    if (!eng) return -EINVAL;
+    int erc = ensure_ring_enabled(eng);
+    if (erc < 0) return erc;
+    uint32_t sub = (*eng->sq_tail) - __atomic_load_n(eng->sq_head, __ATOMIC_ACQUIRE);
+    eng->sq_pending = sub;
+    if (timeout_us == 0u || min_complete == 0u) {
+        int rc = sys_io_uring_enter(eng->ring_fd, sub, 0u, IORING_ENTER_GETEVENTS);
+        int saved_errno = (rc < 0) ? errno : 0;
+        eng->sq_pending = (*eng->sq_tail) - __atomic_load_n(eng->sq_head, __ATOMIC_ACQUIRE);
+        if (rc < 0) return -saved_errno;
+        return rc;
+    }
+#if defined(IORING_ENTER_EXT_ARG)
+    if (eng->has_ext_arg) {
+        struct __kernel_timespec ts;
+        ts.tv_sec = (long long)(timeout_us / 1000000u);
+        ts.tv_nsec = (long long)(timeout_us % 1000000u) * 1000LL;
+        struct io_uring_getevents_arg arg;
+        memset(&arg, 0, sizeof(arg));
+        arg.ts = (uint64_t)(uintptr_t)&ts;
+        int rc = (int)syscall(__NR_io_uring_enter, eng->ring_fd, sub, min_complete,
+                              IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                              &arg, sizeof(arg));
+        int saved_errno = (rc < 0) ? errno : 0;
+        eng->sq_pending = (*eng->sq_tail) - __atomic_load_n(eng->sq_head, __ATOMIC_ACQUIRE);
+        if (rc < 0) return -saved_errno;
+        return rc;
+    }
+#endif
+    /* Fallback for kernels without IORING_FEAT_EXT_ARG: submit, poll ring_fd, then reap. */
+    if (sub > 0u) {
+        int fl_rc = io_engine_flush(eng);
+        if (fl_rc < 0) return fl_rc;
+    }
+    uint32_t avail = __atomic_load_n(eng->cq_tail, __ATOMIC_ACQUIRE) - *eng->cq_head;
+    if (avail >= min_complete) return 0;
+    struct pollfd pfd = {.fd = eng->ring_fd, .events = POLLIN};
+    int ms = (int)((timeout_us + 999u) / 1000u);
+    int prc = poll(&pfd, 1, ms);
+    if (prc < 0) return -errno;
+    int rc = sys_io_uring_enter(eng->ring_fd, 0u, 0u, IORING_ENTER_GETEVENTS);
+    int saved_errno = (rc < 0) ? errno : 0;
+    if (rc < 0) return -saved_errno;
+    return (prc == 0) ? -ETIME : rc;
 }
 
 int io_engine_poll_cqe_ex(io_engine_t *eng, uint64_t *out_tag, int32_t *out_res, uint32_t *out_flags) {

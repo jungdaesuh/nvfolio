@@ -20,11 +20,21 @@ extern "C" {
 
 typedef struct io_engine io_engine_t;
 
+typedef enum {
+    IO_PRIO_DEFAULT   = 0, /* Kernel default priority (IOPRIO_CLASS_NONE, 0) */
+    IO_PRIO_DEMAND    = 1, /* Foreground demand page-in read (IOPRIO_CLASS_BE, 0) */
+    IO_PRIO_PREFETCH  = 2, /* Speculative prefetch read (IOPRIO_CLASS_BE, 4) */
+    IO_PRIO_WRITEBACK = 3, /* Background dirty writeback (IOPRIO_CLASS_IDLE, 0) */
+} io_prio_t;
+
 typedef struct {
     uint64_t reads_submitted;
     uint64_t writes_submitted;
     uint64_t ops_completed;
     uint64_t io_errors;
+    uint64_t prio_demand_ops;
+    uint64_t prio_prefetch_ops;
+    uint64_t prio_writeback_ops;
 } io_engine_stats_t;
 
 int io_engine_open(const char *path,
@@ -81,6 +91,10 @@ int io_engine_alloc_buf(io_engine_t *eng);
 void io_engine_free_buf(io_engine_t *eng, int slot);
 void *io_engine_buf_ptr(io_engine_t *eng, int slot);
 
+/* Set per-SQE I/O priority consumed (and reset to IO_PRIO_DEFAULT) by the next
+ * io_engine_submit_{read,write}[_ext]() call on this single-issuer ring. */
+void io_engine_set_next_prio(io_engine_t *eng, io_prio_t prio);
+
 /* Enqueue async full-page read/write using internal bounce slot. */
 int io_engine_submit_read(io_engine_t *eng, uint64_t page_idx, int buf_slot, uint64_t user_tag);
 int io_engine_submit_write(io_engine_t *eng, uint64_t page_idx, int buf_slot, uint64_t user_tag);
@@ -105,6 +119,10 @@ int io_engine_flush(io_engine_t *eng);
 
 /* Submit pending SQEs and block in io_uring_enter(GETEVENTS) until >= min_complete CQEs ready. */
 int io_engine_wait_cqes(io_engine_t *eng, uint32_t min_complete);
+
+/* Submit pending SQEs and wait for >= min_complete CQEs up to timeout_us microseconds.
+ * Returns >= 0 on completion, -ETIME on timeout, or negative -errno on error. */
+int io_engine_wait_cqes_timeout(io_engine_t *eng, uint32_t min_complete, uint32_t timeout_us);
 
 /* Pop one completed CQE (reaping CQ overflow if needed). Returns 1 or 0. */
 int io_engine_poll_cqe(io_engine_t *eng, uint64_t *out_tag, int32_t *out_res);

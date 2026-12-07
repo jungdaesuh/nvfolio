@@ -2630,6 +2630,138 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             self.assertEqual(sb_nobd["run"](sb_nobd["apply_sb"], "--execute").returncode, 0)  # type: ignore[operator]
             self.assertEqual(sb_nobd["run"](sb_nobd["rb_sb"], "--execute").returncode, 0)  # type: ignore[operator]
 
+    def test_p2s3_discover_persistent_dirfd_and_prefilter_fast_path(self) -> None:
+        """Phase 2 Slice 3: 60 below-threshold scopes skip 1.5s sleep (<0.2s), single dir_fd open, 0 FD leaks, ELOOP safe."""
+        def _fd_count() -> int:
+            return len(os.listdir("/proc/self/fd"))
+
+        # Validate bad keep_warm_mib rejected loudly under normal Python and python3 -O.
+        for bad_kw in (True, False, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                cr.discover_tmux_scopes(Path("/nonexistent"), sample_sec=0.01, keep_warm_mib=bad_kw)  # type: ignore[arg-type]
+
+        fds_start = _fd_count()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "app.slice"
+            proc = root / "proc"
+            app.mkdir()
+            proc.mkdir()
+            (proc / "901").mkdir()
+            (proc / "901" / "comm").write_text("julia\n")
+            (proc / "902").mkdir()
+            (proc / "902" / "comm").write_text("agy\n")
+
+            # 1) 60 below-threshold scopes (32 MiB <= 96 MiB keep_warm_mib) with sample_sec=1.5!
+            n_small = 60
+            for i in range(n_small):
+                _populate_scope(
+                    app / f"tmux-spawn-small-{i:03d}.scope",
+                    mem_bytes=32 * cr.MIB,
+                    anon_bytes=24 * cr.MIB,
+                    pids=(902,),
+                )
+
+            real_open = os.open
+            open_count = [0]
+            scope_dir_opens: dict[str, int] = {}
+
+            def _counting_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+                open_count[0] += 1
+                if isinstance(path, str) and path.startswith("tmux-spawn-") and path.endswith(".scope"):
+                    scope_dir_opens[path] = scope_dir_opens.get(path, 0) + 1
+                return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+            t0 = time.monotonic()
+            with mock.patch.object(os, "open", side_effect=_counting_open):
+                scopes = cr.discover_tmux_scopes(app, sample_sec=1.5, proc_root=proc)
+            elapsed_s = time.monotonic() - t0
+            print(
+                f"\n  [BENCH cold_reclaim 60-scope 0-eligible] wall={elapsed_s * 1000.0:.2f} ms "
+                f"| os.open={open_count[0]} ({open_count[0] / n_small:.2f}/scope) | sample_sec=1.5s"
+            )
+
+            self.assertLess(elapsed_s, 0.2, f"0-eligible 60-scope scan took {elapsed_s:.3f}s (must skip 1.5s sleep!)")
+            self.assertEqual(len(scopes), n_small, "exact scopes_scanned must be preserved")
+            self.assertTrue(all(sc.cpu_pct == 0.0 for sc in scopes))
+            self.assertTrue(all(sc.mem_current_bytes == 32 * cr.MIB for sc in scopes))
+            self.assertTrue(all(cnt == 1 for cnt in scope_dir_opens.values()),
+                            f"each scope dir must be opened once, got {set(scope_dir_opens.values())}")
+            self.assertLessEqual(open_count[0], n_small * 3 + 32,
+                                 f"expected ~2 opens/scope for below-threshold fast path, got {open_count[0]}")
+            plan0, _ = cr.build_reclaim_plan(scopes, _snap(20.0))
+            self.assertEqual(plan0, [])
+            self.assertEqual(_fd_count(), fds_start, "FD leak after 60-scope below-threshold scan!")
+
+            # 2) Add 1 self scope (>96 MiB) + 1 protected julia scope (>96 MiB): STILL 0 eligible -> skips 1.5s sleep!
+            _populate_scope(app / "tmux-spawn-self.scope", mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB, pids=(902,))
+            _populate_scope(app / "tmux-spawn-julia.scope", mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB, pids=(901,))
+            t1 = time.monotonic()
+            scopes_excl = cr.discover_tmux_scopes(
+                app, sample_sec=1.5, self_scope_name="/user.slice/tmux-spawn-self.scope", proc_root=proc,
+            )
+            elapsed_excl = time.monotonic() - t1
+            self.assertLess(elapsed_excl, 0.2, f"self+protected 0-eligible scan took {elapsed_excl:.3f}s")
+            self.assertEqual(len(scopes_excl), n_small + 2)
+            by_excl = {s.name: s for s in scopes_excl}
+            self.assertTrue(by_excl["tmux-spawn-self.scope"].is_self)
+            self.assertIn("julia", by_excl["tmux-spawn-julia.scope"].comms)
+            self.assertEqual(cr.build_reclaim_plan(scopes_excl, _snap(20.0))[0], [])
+            self.assertEqual(_fd_count(), fds_start, "FD leak after self+protected fast scan!")
+
+            # 3) Add 2 eligible scopes (>96 MiB, benign agy): ONLY those 2 sampled across sleep, opened ONCE (persistent dir_fd)!
+            s_idle = app / "tmux-spawn-elig-idle.scope"
+            s_busy = app / "tmux-spawn-elig-busy.scope"
+            _populate_scope(s_idle, mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB, pids=(902,), cpu_usec=1000)
+            _populate_scope(s_busy, mem_bytes=400 * cr.MIB, anon_bytes=350 * cr.MIB, pids=(902,), cpu_usec=1000)
+
+            real_sleep = time.sleep
+
+            def _bump_busy(sec: float) -> None:
+                real_sleep(sec)
+                (s_busy / "cpu.stat").write_text("usage_usec 250000\n")
+
+            scope_dir_opens.clear()
+            with (
+                mock.patch.object(os, "open", side_effect=_counting_open),
+                mock.patch.object(cr.time, "sleep", side_effect=_bump_busy),
+            ):
+                scopes_mix = cr.discover_tmux_scopes(
+                    app, sample_sec=0.05, self_scope_name="/user.slice/tmux-spawn-self.scope", proc_root=proc,
+                )
+            self.assertEqual(len(scopes_mix), n_small + 4)
+            # Persistent dir_fd proof: even the 2 eligible scopes sampled across sleep were opened ONCE!
+            self.assertEqual(scope_dir_opens.get("tmux-spawn-elig-idle.scope"), 1)
+            self.assertEqual(scope_dir_opens.get("tmux-spawn-elig-busy.scope"), 1)
+            by_mix = {s.name: s for s in scopes_mix}
+            self.assertAlmostEqual(by_mix["tmux-spawn-elig-idle.scope"].cpu_pct, 0.0, places=3)
+            self.assertGreater(by_mix["tmux-spawn-elig-busy.scope"].cpu_pct, 10.0)
+            plan_mix, _ = cr.build_reclaim_plan(scopes_mix, _snap(20.0))
+            self.assertEqual([it.scope.name for it in plan_mix], ["tmux-spawn-elig-idle.scope"])
+            self.assertEqual(_fd_count(), fds_start, "FD leak after mixed persistent-dirfd scan!")
+
+            # 4) Symlink / ELOOP safety among below-threshold AND mid-candidate scans (zero FD leaks on error!).
+            decoy_dir = root / "decoy_dir"
+            _populate_scope(decoy_dir, mem_bytes=16 * cr.MIB)
+            sym_scope = app / "tmux-spawn-zzz-evil.scope"
+            os.symlink(decoy_dir, sym_scope)
+            with self.assertRaises(cr.DiscoveryError) as cm_dir_sym:
+                cr.discover_tmux_scopes(app, sample_sec=1.5, proc_root=proc)
+            self.assertEqual(cm_dir_sym.exception.errno, errno.ELOOP)
+            self.assertEqual(_fd_count(), fds_start, "FD leak when symlinked scope triggered ELOOP after open cand_fds!")
+            sym_scope.unlink()
+
+            # Symlinked memory.current inside a below-threshold scope must STILL raise DiscoveryError(ELOOP)!
+            decoy_mem = root / "decoy_mem"
+            decoy_mem.write_text(f"{16 * cr.MIB}\n")
+            target_small = app / "tmux-spawn-small-000.scope"
+            (target_small / "memory.current").unlink()
+            os.symlink(decoy_mem, target_small / "memory.current")
+            with self.assertRaises(cr.DiscoveryError) as cm_file_sym:
+                cr.discover_tmux_scopes(app, sample_sec=1.5, proc_root=proc)
+            self.assertEqual(cm_file_sym.exception.errno, errno.ELOOP)
+            self.assertEqual(_fd_count(), fds_start, "FD leak after memory.current symlink ELOOP!")
+
 
 def dataclasses_replace_path(sc: cr.ScopeInfo, new_path: Path) -> cr.ScopeInfo:
     return cr.ScopeInfo(

@@ -187,12 +187,27 @@ static void test_w2_l15_budget_and_dirty_promote_invariant_50(const char *dir) {
               "#50 INVARIANT VIOLATION: p=%" PRIu64 " expected ver=%" PRIu64, p, exp_ver);
     }
 
+    /* Phase 6: Clean L1.5 promotion cycle (verifies skip-redigest invariant under MEMTIER_DEBUG_INVARIANTS
+     * and proves subsequent modification after clean promotion still writes dirty delta to SSD!). */
+    tier_arena_stats_t st_pre_clean;
+    tier_arena_get_stats(a, &st_pre_clean);
+    for (uint64_t p = 0; p < 192; p++) {
+        CHECK(verify_compressible_page(base + p * wpp, wpp, p, 2), "clean L1.5 promote p=%" PRIu64, p);
+    }
+    /* Modify page 0 AFTER clean L1.5 promotion -> VAES diff against preserved base digest must detect dirty! */
+    fill_compressible_page(base, wpp, 0, 3);
+    CHECK(tier_arena_evict_all(a) == 0, "post-clean-L1.5 evict_all failed");
+    CHECK(verify_compressible_page(base, wpp, 0, 3), "clean L1.5 promoted page write lost after evict!");
+    CHECK(verify_compressible_page(base + wpp, wpp, 1, 2), "clean L1.5 sibling corrupted!");
+
     tier_arena_stats_t st;
     tier_arena_get_stats(a, &st);
     uint64_t used_bytes = st.peak_resident_pages * ps + st.l15_dram_bytes;
     CHECK(st.io_errors == 0, "l15 io_errors=%" PRIu64, st.io_errors);
     CHECK(used_bytes <= bud * ps, "DRAM budget exceeded: used=%" PRIu64 " > cap=%" PRIu64, used_bytes, bud * ps);
-    CHECK(st.l15_puts > 0 && st.l15_hits > 0, "l15 unused: puts=%" PRIu64 " hits=%" PRIu64, st.l15_puts, st.l15_hits);
+    CHECK(st.l15_puts > 0 && st.l15_hits > st_pre_clean.l15_hits,
+          "l15 unused: puts=%" PRIu64 " hits=%" PRIu64 " pre_clean=%" PRIu64,
+          st.l15_puts, st.l15_hits, st_pre_clean.l15_hits);
     printf("  [PASS] test_w2_l15_budget_and_dirty_promote_invariant_50: puts=%" PRIu64 " hits=%" PRIu64
            " total_dram=%.2f/%.2f MiB\n",
            st.l15_puts, st.l15_hits, (double)used_bytes / (1024.0 * 1024.0),

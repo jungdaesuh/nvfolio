@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <linux/userfaultfd.h>
 #include <math.h>
 #include <poll.h>
@@ -18,12 +19,21 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <dirent.h>
+
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 
 #ifndef MADV_PAGEOUT
 #define MADV_PAGEOUT 21
@@ -937,6 +947,16 @@ static size_t count_active_unhit_spec_slots(const nvfoliod_pf_tracker_t *tr) {
     return c;
 }
 
+static uint32_t count_valid_slots(const nvfoliod_pf_tracker_t *tr) {
+    uint32_t c = 0;
+    for (uint32_t s = 0; s < NVFOLIOD_PF_SETS; s++) {
+        for (uint32_t w = 0; w < NVFOLIOD_PF_WAYS; w++) {
+            if (tr->tab[s][w].valid) c++;
+        }
+    }
+    return c;
+}
+
 static void test_m16_multitid_pf_and_conservation(void) {
     /* 1. M16 / BUG-ebpf-2: 24 concurrent sequential threads MUST NOT collapse predictor depth! */
     const uint32_t shift = 16u;
@@ -995,11 +1015,14 @@ static void test_m16_multitid_pf_and_conservation(void) {
               "24-thread sequential stream had excessive false waste (hits=%" PRIu64 " wasted=%" PRIu64 ")",
               st.prefetch_hits, st.prefetch_wasted);
 
-        /* Verify exact conservation law on multi-TID run too. */
+        /* Verify exact conservation law and exact live_count invariant on multi-TID run too. */
         uint64_t lhs = st.prefetch_hits + st.prefetch_wasted + (uint64_t)count_active_unhit_spec_slots(pf);
         CHECK(lhs == st.prefetch_folios_issued,
               "multi-TID conservation broken: hits+wasted+active=%" PRIu64 " != issued=%" PRIu64,
               lhs, st.prefetch_folios_issued);
+        CHECK(pf->live_count == count_valid_slots(pf),
+              "multi-TID live_count mismatch: live_count=%u actual=%u",
+              pf->live_count, count_valid_slots(pf));
     }
     free(pf);
     predictor_destroy(pred);
@@ -1034,7 +1057,7 @@ static void test_m16_multitid_pf_and_conservation(void) {
             }
             uint64_t lhs = st.prefetch_hits + st.prefetch_wasted +
                            (uint64_t)count_active_unhit_spec_slots(tr);
-            if (lhs != st.prefetch_folios_issued) {
+            if (lhs != st.prefetch_folios_issued || tr->live_count != count_valid_slots(tr)) {
                 conserved = 0;
                 break;
             }
@@ -1190,6 +1213,428 @@ static void test_m18_vma_churn_monotonic_cursor_and_single_vma_demote(void) {
                                         diovs[i].iov_len) == 1,
               "demote iov[%zu] violated single-VMA invariant", i);
     }
+}
+
+/* --- 7c. Phase 2 Slice 3: PROCMAP_QUERY fast path, M15 smaps guard, and live_count==0 early-out --- */
+
+static uint64_t test_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int cnt = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] != '.') cnt++;
+    }
+    closedir(d);
+    return cnt;
+}
+
+static void test_procmap_query_fast_path_and_smaps_m15_guard(void) {
+    const size_t FOLIO = 65536u;
+    int fds_before = count_open_fds();
+
+    /* 1. Fallback contract: non-procfs FD (/dev/null) must report unsupported cleanly. */
+    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(devnull >= 0, "open(/dev/null) failed");
+    if (devnull >= 0) {
+        CHECK(nvfoliod_procmap_query_probe(devnull) == 0,
+              "PROCMAP_QUERY probe on /dev/null must return 0 (unsupported)");
+        nvfoliod_vma_t dummy = { 0, 0 };
+        int qrc = nvfoliod_procmap_query_vma(devnull, 0x10000000ULL, FOLIO, &dummy);
+        CHECK(qrc == -ENOTTY || qrc == -EINVAL || qrc == -EOPNOTSUPP || qrc == -ENOSYS,
+              "PROCMAP_QUERY on /dev/null must return fallback errno, got %d", qrc);
+        close(devnull);
+    }
+    CHECK(nvfoliod_procmap_query_probe(-1) == -EBADF, "negative fd probe must return -EBADF");
+    CHECK(nvfoliod_procmap_query_vma(-1, 0x10000000ULL, FOLIO, NULL) == -EBADF,
+          "negative fd query must return -EBADF");
+
+    int maps_fd = open("/proc/self/maps", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    CHECK(maps_fd >= 0, "open(/proc/self/maps) failed");
+    if (maps_fd < 0) return;
+
+    int probe = nvfoliod_procmap_query_probe(maps_fd);
+    CHECK(probe == 0 || probe == 1, "PROCMAP_QUERY probe unexpected rc=%d", probe);
+#ifdef PROCMAP_QUERY
+    CHECK(probe == 1, "expected PROCMAP_QUERY supported on Linux 6.11+ kernel (probe=%d)", probe);
+#endif
+
+    if (probe == 1) {
+        /* 2. Map eligible and hostile VMAs and verify exact PROCMAP_QUERY filtering. */
+        void *anon_rw = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *named_ok = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *named_gpu = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *shared_rw = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        void *exec_rwx = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE | PROT_EXEC,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *ro_priv = mmap(NULL, 2 * FOLIO, PROT_READ,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *guard_none = mmap(NULL, 2 * FOLIO, PROT_NONE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *hole_va = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int tmp_fd = open("/tmp", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        void *file_priv = MAP_FAILED;
+        if (tmp_fd >= 0 && ftruncate(tmp_fd, (off_t)(2 * FOLIO)) == 0) {
+            file_priv = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE, MAP_PRIVATE, tmp_fd, 0);
+        }
+
+        CHECK(anon_rw != MAP_FAILED && named_ok != MAP_FAILED && named_gpu != MAP_FAILED &&
+              shared_rw != MAP_FAILED && exec_rwx != MAP_FAILED && ro_priv != MAP_FAILED &&
+              guard_none != MAP_FAILED && hole_va != MAP_FAILED && file_priv != MAP_FAILED,
+              "mmap setup failed in PROCMAP_QUERY test");
+
+        if (anon_rw != MAP_FAILED && named_ok != MAP_FAILED && named_gpu != MAP_FAILED &&
+            shared_rw != MAP_FAILED && exec_rwx != MAP_FAILED && ro_priv != MAP_FAILED &&
+            guard_none != MAP_FAILED && hole_va != MAP_FAILED && file_priv != MAP_FAILED) {
+            int set_ok_name = (prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                                     named_ok, 2 * FOLIO, "nvfolio_fast") == 0);
+            int set_gpu_name = (prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                                      named_gpu, 2 * FOLIO, "cuda_pinned") == 0);
+            munmap(hole_va, 2 * FOLIO);
+
+            nvfoliod_vma_t anon_qv = { 0, 0 };
+            nvfoliod_vma_t qv = { 0, 0 };
+            uint64_t anon_a = (uint64_t)(uintptr_t)anon_rw;
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, anon_a, FOLIO, &anon_qv) == 1,
+                  "safe anonymous rw-p VMA must be admitted by PROCMAP_QUERY");
+            CHECK(anon_qv.start <= anon_a && anon_a + 2 * FOLIO <= anon_qv.end,
+                  "returned VMA [0x%" PRIx64 ", 0x%" PRIx64 ") must cover anon mapping",
+                  anon_qv.start, anon_qv.end);
+
+            /* Strictly intersect with narrower BPF [evt_start, evt_end) bounds. */
+            uint64_t bpf_lo = anon_a;
+            uint64_t bpf_hi = anon_a + FOLIO;
+            uint64_t eff_lo = anon_qv.start > bpf_lo ? anon_qv.start : bpf_lo;
+            uint64_t eff_hi = anon_qv.end < bpf_hi ? anon_qv.end : bpf_hi;
+            nvfoliod_vma_t inter_vma = { eff_lo, eff_hi };
+            nvfoliod_vma_table_t inter_tbl = { .vmas = &inter_vma, .count = 1, .cap = 1 };
+            uint64_t cand[2] = { anon_a, anon_a + FOLIO };
+            struct iovec iovs[2];
+            size_t ni = nvfoliod_build_clamped_iovs(&inter_tbl, cand, 2, FOLIO,
+                                                    1024u * 1024u, iovs, 2);
+            CHECK(ni == 1 && (uint64_t)(uintptr_t)iovs[0].iov_base == anon_a &&
+                  iovs[0].iov_len == FOLIO,
+                  "BPF x PROCMAP_QUERY intersection must clamp candidate outside evt bounds");
+
+            if (set_ok_name) {
+                CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)named_ok,
+                                                 FOLIO, &qv) == 1,
+                      "[anon:nvfolio_fast] must be admitted by PROCMAP_QUERY");
+            }
+            if (set_gpu_name) {
+                CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)named_gpu,
+                                                 FOLIO, &qv) == 0,
+                      "[anon:cuda_pinned] MUST be rejected by PROCMAP_QUERY");
+            }
+
+            /* Hostile VMAs MUST be rejected. */
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)shared_rw,
+                                             FOLIO, &qv) == 0,
+                  "MAP_SHARED VMA MUST be rejected by PROCMAP_QUERY");
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)file_priv,
+                                             FOLIO, &qv) == 0,
+                  "file-backed MAP_PRIVATE VMA MUST be rejected by PROCMAP_QUERY");
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)exec_rwx,
+                                             FOLIO, &qv) == 0,
+                  "PROT_EXEC VMA MUST be rejected by PROCMAP_QUERY");
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)ro_priv,
+                                             FOLIO, &qv) == 0,
+                  "read-only VMA MUST be rejected by PROCMAP_QUERY");
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)guard_none,
+                                             FOLIO, &qv) == 0,
+                  "PROT_NONE guard VMA MUST be rejected by PROCMAP_QUERY");
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, (uint64_t)(uintptr_t)hole_va,
+                                             FOLIO, &qv) == 0,
+                  "unmapped hole MUST be rejected by PROCMAP_QUERY");
+            /* Locate the real [stack] VMA from /proc/self/maps (immune to ASan fake-stack). */
+            uint64_t stack_pg = 0;
+            FILE *mfp = fopen("/proc/self/maps", "r");
+            if (mfp) {
+                char mline[1024];
+                while (fgets(mline, sizeof(mline), mfp) != NULL) {
+                    if (strstr(mline, "[stack]") != NULL) {
+                        unsigned long long s0 = 0, s1 = 0;
+                        if (sscanf(mline, "%llx-%llx", &s0, &s1) == 2 && s0 < s1) {
+                            stack_pg = (uint64_t)s0;
+                            break;
+                        }
+                    }
+                }
+                fclose(mfp);
+            }
+            CHECK(stack_pg != 0, "failed to locate [stack] VMA in /proc/self/maps");
+            if (stack_pg != 0) {
+                CHECK(nvfoliod_procmap_query_vma(maps_fd, stack_pg, 4096u, &qv) == 0,
+                      "[stack] MUST be rejected by PROCMAP_QUERY");
+            }
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, anon_a, 0u, &qv) == 0,
+                  "zero length MUST be rejected");
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, UINT64_MAX - 4095ULL, FOLIO, &qv) == 0,
+                  "address overflow MUST be rejected");
+            /* Range crossing past VMA end into adjacent PROT_NONE / unmapped hole rejected. */
+            uint64_t huge_span = (anon_qv.end - anon_a) + 4096u;
+            CHECK(nvfoliod_procmap_query_vma(maps_fd, anon_a, (size_t)huge_span, &qv) == 0,
+                  "cross-VMA-end span MUST be rejected by PROCMAP_QUERY");
+
+            /* 3. Exited child maps_fd MUST return -ESRCH so daemon retires target cleanly. */
+            pid_t ch = fork();
+            if (ch == 0) {
+                pause();
+                _exit(0);
+            }
+            CHECK(ch > 0, "fork dead-child probe failed");
+            if (ch > 0) {
+                char cpath[64];
+                snprintf(cpath, sizeof(cpath), "/proc/%d/maps", (int)ch);
+                int cfd = open(cpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                kill(ch, SIGKILL);
+                waitpid(ch, NULL, 0);
+                if (cfd >= 0) {
+                    int dead_rc = nvfoliod_procmap_query_vma(cfd, anon_a, FOLIO, &qv);
+                    CHECK(dead_rc == -ESRCH,
+                          "PROCMAP_QUERY on exited child must return -ESRCH, got %d", dead_rc);
+                    close(cfd);
+                }
+            }
+
+            /* 4. Audit Trap 1 / M15 guard: verify smaps cold-demotion parser STILL rejects
+             *    live mlock() and userfaultfd VMAs (which PROCMAP_QUERY does not expose). */
+            void *mlock_vma = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void *uffd_vma = mmap(NULL, 2 * FOLIO, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mlock_vma != MAP_FAILED && uffd_vma != MAP_FAILED) {
+                memset(mlock_vma, 0x44, 2 * FOLIO);
+                memset(uffd_vma, 0x55, 2 * FOLIO);
+                int ml_ok = (syscall(__NR_mlock, mlock_vma, 2 * FOLIO) == 0);
+                int uffd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+                if (uffd < 0) uffd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+                int uffd_ok = 0;
+                if (uffd >= 0) {
+                    struct uffdio_api api = { .api = UFFD_API };
+                    if (ioctl(uffd, UFFDIO_API, &api) == 0) {
+                        struct uffdio_register reg = {
+                            .range = { .start = (uintptr_t)uffd_vma, .len = 2 * FOLIO },
+                            .mode = UFFDIO_REGISTER_MODE_MISSING,
+                        };
+                        if (ioctl(uffd, UFFDIO_REGISTER, &reg) == 0) uffd_ok = 1;
+                    }
+                }
+                FILE *sfp = fopen("/proc/self/smaps", "r");
+                CHECK(sfp != NULL, "fopen(/proc/self/smaps) failed in M15 guard");
+                if (sfp) {
+                    nvfoliod_vma_table_t smaps_tbl;
+                    memset(&smaps_tbl, 0, sizeof(smaps_tbl));
+                    CHECK(nvfoliod_parse_smaps_fp(sfp, &smaps_tbl) == 0,
+                          "smaps parse failed in M15 guard");
+                    fclose(sfp);
+                    if (ml_ok) {
+                        CHECK(nvfoliod_vma_allows_range(&smaps_tbl, (uint64_t)(uintptr_t)mlock_vma, FOLIO) == 0,
+                              "M15 guard: smaps cold demotion MUST still reject mlock VMA");
+                    }
+                    if (uffd_ok) {
+                        CHECK(nvfoliod_vma_allows_range(&smaps_tbl, (uint64_t)(uintptr_t)uffd_vma, FOLIO) == 0,
+                              "M15 guard: smaps cold demotion MUST still reject userfaultfd VMA");
+                    }
+                    nvfoliod_vma_table_free(&smaps_tbl);
+                }
+                if (uffd >= 0) close(uffd);
+                if (ml_ok) (void)syscall(__NR_munlock, mlock_vma, 2 * FOLIO);
+            }
+            if (mlock_vma != MAP_FAILED) munmap(mlock_vma, 2 * FOLIO);
+            if (uffd_vma != MAP_FAILED) munmap(uffd_vma, 2 * FOLIO);
+
+            /* 5. Microbenchmark: O(log N) PROCMAP_QUERY vs full /proc/self/smaps scan
+             *    with 256 extra distinct VMAs (separated by PROT_NONE guards so kernel doesn't merge). */
+            const size_t N_EXTRA = 256u;
+            void **extra_maps = calloc(N_EXTRA, sizeof(void *));
+            if (extra_maps) {
+                for (size_t i = 0; i < N_EXTRA; i++) {
+                    void *p = mmap(NULL, 8192u, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (p != MAP_FAILED) {
+                        (void)mprotect((char *)p + 4096u, 4096u, PROT_NONE);
+                        extra_maps[i] = p;
+                    }
+                }
+            }
+
+            const size_t PQ_ITERS = 5000u;
+            uint64_t pq_t0 = test_now_ns();
+            size_t pq_ok = 0;
+            for (size_t i = 0; i < PQ_ITERS; i++) {
+                nvfoliod_vma_t tmp_v = { 0, 0 };
+                if (nvfoliod_procmap_query_vma(maps_fd, anon_a, FOLIO, &tmp_v) == 1) pq_ok++;
+            }
+            uint64_t pq_dt = test_now_ns() - pq_t0;
+            double pq_ns = (double)pq_dt / (double)PQ_ITERS;
+
+            const size_t SMAPS_ITERS = 15u;
+            uint64_t sm_t0 = test_now_ns();
+            size_t sm_ok = 0;
+            for (size_t i = 0; i < SMAPS_ITERS; i++) {
+                FILE *sfp = fopen("/proc/self/smaps", "r");
+                if (sfp) {
+                    nvfoliod_vma_table_t t;
+                    memset(&t, 0, sizeof(t));
+                    if (nvfoliod_parse_smaps_fp(sfp, &t) == 0 &&
+                        nvfoliod_vma_allows_range(&t, anon_a, FOLIO) == 1) {
+                        sm_ok++;
+                    }
+                    fclose(sfp);
+                    nvfoliod_vma_table_free(&t);
+                }
+            }
+            uint64_t sm_dt = test_now_ns() - sm_t0;
+            double sm_ns = (double)sm_dt / (double)SMAPS_ITERS;
+            double speedup = (pq_ns > 0.0) ? (sm_ns / pq_ns) : 0.0;
+            printf("  [BENCH PROCMAP_QUERY] procmap_query=%.1f ns/op | smaps_parse=%.1f ns/op (%.1f us) | speedup=%.1fx\n",
+                   pq_ns, sm_ns, sm_ns / 1000.0, speedup);
+
+            CHECK(pq_ok == PQ_ITERS && sm_ok == SMAPS_ITERS,
+                  "PROCMAP_QUERY bench accuracy mismatch (pq=%zu/%zu sm=%zu/%zu)",
+                  pq_ok, PQ_ITERS, sm_ok, SMAPS_ITERS);
+            CHECK(speedup > 20.0,
+                  "PROCMAP_QUERY must be >20x faster than smaps parse (got %.1fx: %.1f ns vs %.1f ns)",
+                  speedup, pq_ns, sm_ns);
+
+            if (extra_maps) {
+                for (size_t i = 0; i < N_EXTRA; i++) {
+                    if (extra_maps[i]) munmap(extra_maps[i], 8192u);
+                }
+                free(extra_maps);
+            }
+        }
+
+        if (anon_rw != MAP_FAILED) munmap(anon_rw, 2 * FOLIO);
+        if (named_ok != MAP_FAILED) munmap(named_ok, 2 * FOLIO);
+        if (named_gpu != MAP_FAILED) munmap(named_gpu, 2 * FOLIO);
+        if (shared_rw != MAP_FAILED) munmap(shared_rw, 2 * FOLIO);
+        if (exec_rwx != MAP_FAILED) munmap(exec_rwx, 2 * FOLIO);
+        if (ro_priv != MAP_FAILED) munmap(ro_priv, 2 * FOLIO);
+        if (guard_none != MAP_FAILED) munmap(guard_none, 2 * FOLIO);
+        if (file_priv != MAP_FAILED) munmap(file_priv, 2 * FOLIO);
+        if (tmp_fd >= 0) close(tmp_fd);
+    }
+
+    close(maps_fd);
+    int fds_after = count_open_fds();
+    CHECK(fds_before >= 0 && fds_after == fds_before,
+          "PROCMAP_QUERY test leaked FDs (before=%d after=%d)", fds_before, fds_after);
+}
+
+static void test_pf_live_count_early_out_and_bench(void) {
+    const size_t N_TARGETS = NVFOLIOD_MAX_TARGET_PIDS; /* 64 targets = 131,072 total slots */
+    nvfoliod_pf_tracker_t *trackers = calloc(N_TARGETS, sizeof(*trackers));
+    CHECK(trackers != NULL, "calloc 64 trackers failed");
+    if (!trackers) return;
+
+    nvfoliod_stats_t st;
+    memset(&st, 0, sizeof(st));
+    const uint64_t t0 = 1000000000ULL;
+    const uint64_t ttl = NVFOLIOD_PF_TTL_NS;
+
+    /* 1. Mixed idle (60) + active (4) targets: verify exact live_count + conservation across ABA cycles. */
+    for (size_t i = 0; i < 4u; i++) {
+        uint32_t tid = (uint32_t)(500u + i);
+        nvfoliod_pf_record_issued(&trackers[i], 16u, (0x1000ULL + i * 16ULL) << 16,
+                                  tid, t0, ttl, 0u, &st, NULL); /* spec unhit -> will waste */
+        nvfoliod_pf_record_issued(&trackers[i], 16u, (0x1001ULL + i * 16ULL) << 16,
+                                  tid, t0, ttl, 0u, &st, NULL); /* spec -> will hit */
+        nvfoliod_pf_record_issued(&trackers[i], 16u, (0x1002ULL + i * 16ULL) << 16,
+                                  tid, t0, ttl, 1u, &st, NULL); /* intra-folio */
+        CHECK(nvfoliod_pf_lookup_hit(&trackers[i], 16u, (0x1001ULL + i * 16ULL) << 16,
+                                     t0 + 1000ULL, ttl, &st, NULL) == 1,
+              "active target %zu spec hit failed", i);
+        CHECK(trackers[i].live_count == 3u && count_valid_slots(&trackers[i]) == 3u,
+              "active target %zu live_count=%u actual=%u (expected 3)",
+              i, trackers[i].live_count, count_valid_slots(&trackers[i]));
+    }
+    for (size_t i = 4u; i < N_TARGETS; i++) {
+        CHECK(trackers[i].live_count == 0u && count_valid_slots(&trackers[i]) == 0u,
+              "idle target %zu must have live_count==0", i);
+    }
+
+    /* Sweep before TTL: nothing expires; conservation holds. */
+    for (size_t i = 0; i < N_TARGETS; i++) {
+        nvfoliod_pf_expire_idle(&trackers[i], t0 + ttl, ttl, &st, NULL);
+    }
+    uint64_t active_before = 0;
+    for (size_t i = 0; i < N_TARGETS; i++) active_before += (uint64_t)count_active_unhit_spec_slots(&trackers[i]);
+    CHECK(st.prefetch_hits == 4u && st.prefetch_wasted == 0u && active_before == 4u &&
+          st.prefetch_hits + st.prefetch_wasted + active_before == st.prefetch_folios_issued,
+          "pre-TTL conservation failed (hits=%" PRIu64 " wasted=%" PRIu64 " active=%" PRIu64 " issued=%" PRIu64 ")",
+          st.prefetch_hits, st.prefetch_wasted, active_before, st.prefetch_folios_issued);
+
+    /* Sweep past TTL: all 4 active targets expire back to live_count == 0; exact conservation holds. */
+    for (size_t i = 0; i < N_TARGETS; i++) {
+        nvfoliod_pf_expire_idle(&trackers[i], t0 + ttl + 1ULL, ttl, &st, NULL);
+        CHECK(trackers[i].live_count == 0u && count_valid_slots(&trackers[i]) == 0u,
+              "post-TTL target %zu must drop to live_count==0 (got %u/%u)",
+              i, trackers[i].live_count, count_valid_slots(&trackers[i]));
+    }
+    CHECK(st.prefetch_hits == 4u && st.prefetch_wasted == 4u && st.prefetch_folios_issued == 8u,
+          "post-TTL conservation failed (hits=%" PRIu64 " wasted=%" PRIu64 " issued=%" PRIu64 ")",
+          st.prefetch_hits, st.prefetch_wasted, st.prefetch_folios_issued);
+
+    /* ABA re-activation on target 0: 0 -> 1 -> 0 via nvfoliod_pf_lookup_hit expiry. */
+    nvfoliod_pf_record_issued(&trackers[0], 16u, 0x70000000ULL, 777u, t0, ttl, 0u, &st, NULL);
+    CHECK(trackers[0].live_count == 1u, "ABA re-activation must bump live_count to 1");
+    CHECK(nvfoliod_pf_lookup_hit(&trackers[0], 16u, 0x70000000ULL, t0 + ttl + 10ULL, ttl, &st, NULL) == 0,
+          "expired lookup must return 0");
+    CHECK(trackers[0].live_count == 0u && count_valid_slots(&trackers[0]) == 0u,
+          "expired lookup must decrement live_count back to 0");
+    CHECK(st.prefetch_hits + st.prefetch_wasted == st.prefetch_folios_issued,
+          "ABA conservation broken");
+
+    /* 2. Microbenchmark: 64 idle targets (131,072 total slots) early-out vs unguarded full scan. */
+    const size_t SWEEPS = 2000u;
+    uint64_t fast_t0 = test_now_ns();
+    for (size_t rep = 0; rep < SWEEPS; rep++) {
+        uint64_t cur = t0 + ttl + 100ULL + rep;
+        for (size_t i = 0; i < N_TARGETS; i++) {
+            nvfoliod_pf_expire_idle(&trackers[i], cur, ttl, &st, NULL);
+        }
+    }
+    uint64_t fast_dt = test_now_ns() - fast_t0;
+    double fast_ns = (double)fast_dt / (double)SWEEPS;
+
+    /* Baseline: touch all 64 * 2048 = 131,072 slots (simulating pre-guard idle scan). */
+    const size_t BASE_SWEEPS = 200u;
+    volatile uint64_t sink = 0;
+    uint64_t base_t0 = test_now_ns();
+    for (size_t rep = 0; rep < BASE_SWEEPS; rep++) {
+        uint64_t valid_seen = 0;
+        for (size_t i = 0; i < N_TARGETS; i++) {
+            for (uint32_t s = 0; s < NVFOLIOD_PF_SETS; s++) {
+                for (uint32_t w = 0; w < NVFOLIOD_PF_WAYS; w++) {
+                    if (trackers[i].tab[s][w].valid) valid_seen++;
+                }
+            }
+        }
+        sink += valid_seen;
+    }
+    uint64_t base_dt = test_now_ns() - base_t0;
+    double base_ns = (double)base_dt / (double)BASE_SWEEPS;
+    double speedup = (fast_ns > 0.0) ? (base_ns / fast_ns) : 0.0;
+    printf("  [BENCH live_count==0 64-target idle sweep] fast=%.1f ns/sweep | full_131k=%.1f ns/sweep | speedup=%.1fx (sink=%" PRIu64 ")\n",
+           fast_ns, base_ns, speedup, (uint64_t)sink);
+    CHECK(speedup > 50.0,
+          "live_count==0 early-out must be >50x faster on 64 idle targets (got %.1fx: %.1f ns vs %.1f ns)",
+          speedup, fast_ns, base_ns);
+
+    free(trackers);
 }
 
 /* --- 8. Live Isolated End-to-End BPF + process_madvise Tests --- */
@@ -1610,6 +2055,8 @@ int main(int argc, char **argv) {
     test_m16_multitid_pf_and_conservation();
     test_m17_multithread_tid_and_pidfd_lifecycle();
     test_m18_vma_churn_monotonic_cursor_and_single_vma_demote();
+    test_procmap_query_fast_path_and_smaps_m15_guard();
+    test_pf_live_count_early_out_and_bench();
 
     if (unit_only) {
         fprintf(stderr, "SKIP live BPF E2E tests (--unit-only)\n");

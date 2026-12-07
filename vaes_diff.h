@@ -12,9 +12,10 @@ extern "C" {
 /*
  * Sub-page (4 KiB) 128-bit content digest & dirty-bitmask diff engine.
  * Computes position-dependent, keyed 2-round Davies-Meyer AES-ENC 128-bit
- * digests via Zen 5 AVX-512 VAES (with bit-exact portable software AES-128
- * fallback) to detect modified 4 KiB subpages after atomic reverse UFFDIO_MOVE
- * with zero WP traps and zero TOCTOU races.
+ * digests with runtime CPUID dispatch (AVX-512 VAES -> AES-NI -> portable
+ * scalar AES-128 fallback, all 100% bit-exact) to detect modified 4 KiB
+ * subpages after atomic reverse UFFDIO_MOVE with zero WP traps and zero
+ * TOCTOU races.
  */
 
 #define VAES_SUBPAGE_BYTES 4096u
@@ -100,8 +101,26 @@ static inline uint16_t vaes_diff_64k(const void *folio64k,
                                      out_new ? out_new->sub : NULL);
 }
 
-/* Active runtime backend identifier ("avx512-vaes2" or "scalar-aes128"). */
+/* Active runtime backend identifier ("avx512-vaes2", "aesni-aes128", or "scalar-aes128"). */
 const char *vaes_diff_backend_name(void);
+
+typedef enum {
+    VAES_BACKEND_AUTO   = 0,
+    VAES_BACKEND_SCALAR = 1,
+    VAES_BACKEND_AESNI  = 2,
+    VAES_BACKEND_AVX512 = 3,
+} vaes_backend_t;
+
+/* Return 1 if backend is supported on the current CPU, 0 otherwise. */
+int vaes_backend_supported(vaes_backend_t backend);
+
+/* Compute a 4 KiB keyed digest using an explicit backend (for cross-backend parity tests).
+ * Returns 0 on success, -ENOTSUP if unsupported on this CPU, or -EINVAL if out == NULL
+ * or backend is invalid. If page4k == NULL && out != NULL, zeroes *out and returns 0. */
+int vaes_hash_4k_with_backend(vaes_backend_t backend,
+                              const void *page4k,
+                              const vaes_digest128_t *key,
+                              vaes_digest128_t *out);
 
 #ifdef __cplusplus
 }

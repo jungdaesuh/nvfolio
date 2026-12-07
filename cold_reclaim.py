@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse, contextlib, dataclasses, errno, fcntl, fnmatch, json, math, os, stat, sys, time, warnings
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 TASK_COMM_MAX_BYTES = 15  # Linux TASK_COMM_LEN (16) minus NUL terminator.
 _GLOB_CHARS = frozenset("*?[")
@@ -62,6 +62,7 @@ MIB, GIB, PAGE_SIZE, MIN_RECLAIM_BYTES = 1024**2, 1024**3, 4096, 16 * 1024**2
 MAX_CHUNK_MIB, MAX_SAMPLE_SEC = 64.0, 60.0
 DEFAULT_IDLE_CPU_PCT, DEFAULT_MIN_ANON_MIB, DEFAULT_KEEP_WARM_MIB = 0.5, 128.0, 96.0
 DEFAULT_MAX_RECLAIM_GIB, DEFAULT_MIN_SWAP_FREE_GIB, DEFAULT_CHUNK_MIB, DEFAULT_MAX_PSI_AVG10 = 2.5, 3.0, 64.0, 1.0
+_MAX_PERSISTENT_SCOPE_FDS = 256
 
 
 class ReclaimLockError(BlockingIOError):
@@ -134,21 +135,31 @@ def _validate_scope(sc: ScopeInfo) -> None:
         raise ValueError(f"scope.cpu_sample_mono must be finite non-negative float or None, got {sc.cpu_sample_mono!r}")
 
 
+def _open_child_dir_fd(parent_fd: int, name: str, full_path: Path) -> int:
+    """Open one direct child directory of parent_fd with O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW."""
+    if "/" in name or name in ("", ".", ".."):
+        raise OSError(errno.ELOOP, "invalid directory entry", str(full_path))
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except NotADirectoryError:
+        try:
+            if stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode):
+                raise OSError(errno.ELOOP, "symlink forbidden", str(full_path))
+        except FileNotFoundError:
+            pass
+        raise
+
+
 @contextlib.contextmanager
 def _dir_fd(path: Path, base_fd: int | None = None) -> Iterator[int]:
     """Open directory verifying every component with O_NOFOLLOW (blocks symlinks & '..')."""
     if ".." in path.parts:
         raise OSError(errno.ELOOP, "parent traversal forbidden", str(path))
     parts = path.parts if base_fd is not None else (path if path.is_absolute() else Path(os.getcwd()) / path).parts[1:]
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY) if base_fd is None else os.dup(base_fd)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) if base_fd is None else os.dup(base_fd)
     try:
         for part in (p for p in parts if p not in ("", ".", "/")):
-            try:
-                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            except NotADirectoryError:
-                if stat.S_ISLNK(os.lstat(part, dir_fd=fd).st_mode):
-                    raise OSError(errno.ELOOP, "symlink forbidden", str(path))
-                raise
+            nxt = _open_child_dir_fd(fd, part, path)
             os.close(fd)
             fd = nxt
         yield fd
@@ -161,7 +172,7 @@ def _read_nofollow(target: int | Path, name: str | None = None, *, optional: boo
         if isinstance(target, Path):
             with _dir_fd(target.parent) as dfd:
                 return _read_nofollow(dfd, target.name, optional=optional)
-        fd = os.open(name or "", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=target)
+        fd = os.open(name or "", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=target)
         try:
             fh = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
         except BaseException:
@@ -189,7 +200,7 @@ def _kv_int(text: str, key: str) -> int | None:
 def _write_reclaim_nofollow(scope_dir: Path, payload: bytes) -> None:
     """Write memory.reclaim refusing parent/leaf symlinks and guarding zero-byte writes."""
     with _dir_fd(scope_dir) as dfd:
-        fd = os.open("memory.reclaim", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=dfd)
+        fd = os.open("memory.reclaim", os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
         try:
             view, written = memoryview(payload), 0
             while written < len(payload):
@@ -208,7 +219,7 @@ def _reclaim_lock(lock_path: Path | None) -> Iterator[None]:
         base.mkdir(parents=True, exist_ok=True)
         lock_path = base / "cold_reclaim.lock"
     with _dir_fd(lock_path.parent) as dfd:
-        fd = os.open(lock_path.name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        fd = os.open(lock_path.name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -295,8 +306,52 @@ def _is_protected(comm: str, protected: frozenset[str]) -> bool:
     return False
 
 
+def _read_scope_comms(
+    dfd: int, proc_root: Path, proc_fd_getter: Callable[[], int] | None = None,
+) -> tuple[str, ...]:
+    """Collect sorted process comms across a scope dir and its nested sub-cgroups (symlink-free)."""
+    pids: set[str] = set()
+
+    def _walk(cur_fd: int, depth: int = 0) -> None:
+        if depth > 16:
+            raise OSError(errno.ELOOP, "cgroup nesting depth exceeded")
+        with os.scandir(cur_fd) as it:
+            for entry in it:
+                name = entry.name
+                if entry.is_symlink():
+                    raise OSError(errno.ELOOP, f"symlink forbidden in cgroup: {name}")
+                if name == "cgroup.procs" and entry.is_file(follow_symlinks=False):
+                    pids.update(t for t in (_read_nofollow(cur_fd, name) or "").split() if t.isdigit())
+                elif entry.is_dir(follow_symlinks=False):
+                    sub = _open_child_dir_fd(cur_fd, name, Path(name))
+                    try:
+                        _walk(sub, depth + 1)
+                    finally:
+                        os.close(sub)
+
+    _walk(dfd)
+    comms: set[str] = set()
+    if pids:
+        def _scan_pids(pfd: int) -> None:
+            for pid in pids:
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    pdir = _open_child_dir_fd(pfd, pid, proc_root / pid)
+                    try:
+                        comms.add((_read_nofollow(pdir, "comm") or "").strip())
+                    finally:
+                        os.close(pdir)
+
+        if proc_fd_getter is not None:
+            _scan_pids(proc_fd_getter())
+        else:
+            with _dir_fd(proc_root) as pfd:
+                _scan_pids(pfd)
+    return tuple(sorted(comms))
+
+
 def _probe_scope_at(
     dfd: int, proc_root: Path, *, want_anon: bool = False, allow_no_psi: bool = False,
+    proc_fd_getter: Callable[[], int] | None = None,
 ) -> tuple[int, int, int, float, tuple[str, ...], int | None]:
     mem = _nonneg_int((_read_nofollow(dfd, "memory.current") or "").strip(), "memory.current")
     anon_v = _kv_int(_read_nofollow(dfd, "memory.stat") or "", "anon") if want_anon else 0
@@ -305,98 +360,138 @@ def _probe_scope_at(
     psi_txt, cpu_txt = _read_nofollow(dfd, "memory.pressure", optional=True), _read_nofollow(dfd, "cpu.stat", optional=True)
     psi = parse_psi_some_avg10(psi_txt, default=math.inf) if psi_txt is not None else _missing_psi_value("memory.pressure", allow_no_psi)
     cpu_usec = _kv_int(cpu_txt, "usage_usec") if cpu_txt is not None else None
-    pids: set[str] = set()
-
-    def _walk(cur_fd: int, depth: int = 0) -> None:
-        if depth > 16:
-            raise OSError(errno.ELOOP, "cgroup nesting depth exceeded")
-        for name in os.listdir(cur_fd):
-            mode = os.lstat(name, dir_fd=cur_fd).st_mode
-            if stat.S_ISLNK(mode):
-                raise OSError(errno.ELOOP, f"symlink forbidden in cgroup: {name}")
-            if name == "cgroup.procs" and stat.S_ISREG(mode):
-                pids.update(t for t in (_read_nofollow(cur_fd, name) or "").split() if t.isdigit())
-            elif stat.S_ISDIR(mode):
-                with _dir_fd(Path(name), cur_fd) as sub:
-                    _walk(sub, depth + 1)
-
-    _walk(dfd)
-    comms: set[str] = set()
-    if pids:
-        with _dir_fd(proc_root) as pfd:
-            for pid in pids:
-                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                    with _dir_fd(Path(pid), pfd) as pdir:
-                        comms.add((_read_nofollow(pdir, "comm") or "").strip())
-    return mem, anon, swap, psi, tuple(sorted(comms)), cpu_usec
+    comms = _read_scope_comms(dfd, proc_root, proc_fd_getter)
+    return mem, anon, swap, psi, comms, cpu_usec
 
 
 def discover_tmux_scopes(
     app_slice_dir: Path, sample_sec: float = 1.5, self_scope_name: str | None = None,
     proc_root: Path = Path("/proc"), *, allow_no_psi: bool = False,
+    keep_warm_mib: float = DEFAULT_KEEP_WARM_MIB,
+    protected_comms: Iterable[str] = DEFAULT_PROTECTED_COMMS,
 ) -> list[ScopeInfo]:
-    """Discover real (non-symlink) tmux-spawn-*.scope cgroups and measure CPU% + PSI."""
+    """Discover real (non-symlink) tmux-spawn-*.scope cgroups and measure CPU% + PSI.
+
+    Opens each scope directory once with O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW and pre-filters
+    self, <= keep_warm_mib, and protected scopes before sleeping sample_sec.
+    """
     _check_float("sample_sec", sample_sec, allow_zero=False, max_val=MAX_SAMPLE_SEC)
+    keep_warm_b = _scaled_bytes("keep_warm_mib", keep_warm_mib, MIB)
+    protected = frozenset(protected_comms)
+    self_parts = Path(self_scope_name).parts if self_scope_name else ()
     try:
-        with _dir_fd(app_slice_dir) as afd:
+        with contextlib.ExitStack() as stack:
+            afd = stack.enter_context(_dir_fd(app_slice_dir))
             entries = sorted(n for n in os.listdir(afd) if n.startswith("tmux-spawn-") and n.endswith(".scope"))
             if not entries:
                 return []
-            t0, cpu_before, probe_errors = time.monotonic(), {}, 0
-            for name in entries:
-                try:
-                    with _dir_fd(Path(name), afd) as sfd:
+
+            proc_fd_box: list[int | None] = [None]
+
+            def _get_proc_fd() -> int:
+                if proc_fd_box[0] is None:
+                    proc_fd_box[0] = stack.enter_context(_dir_fd(proc_root))
+                return proc_fd_box[0]
+
+            prefiltered: list[ScopeInfo] = []
+            candidates: list[tuple[str, int, float]] = []
+            cand_fds: dict[str, int] = {}
+            probe_errors = 0
+            try:
+                for name in entries:
+                    scope_path = app_slice_dir / name
+                    sfd: int | None = None
+                    try:
+                        sfd = _open_child_dir_fd(afd, name, scope_path)
+                        is_self = name in self_parts
+                        mem = _nonneg_int((_read_nofollow(sfd, "memory.current") or "").strip(), "memory.current")
+                        if is_self or mem <= keep_warm_b:
+                            prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, (), is_self, 0.0, None, None))
+                            continue
+                        comms = _read_scope_comms(sfd, proc_root, _get_proc_fd)
+                        if protected and any(_is_protected(c, protected) for c in comms):
+                            prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, comms, False, 0.0, None, None))
+                            continue
                         u0 = _kv_int(_read_nofollow(sfd, "cpu.stat") or "", "usage_usec")
-                    if u0 is None:
+                        if u0 is None:
+                            probe_errors += 1
+                            continue
+                        u0_mono = time.monotonic()
+                        if len(cand_fds) < _MAX_PERSISTENT_SCOPE_FDS:
+                            cand_fds[name] = sfd
+                            sfd = None  # Ownership transferred to cand_fds
+                        candidates.append((name, u0, u0_mono))
+                    except (FileNotFoundError, ProcessLookupError, ValueError):
                         probe_errors += 1
-                    else:
-                        cpu_before[name] = u0
-                except (FileNotFoundError, ProcessLookupError, ValueError):
-                    probe_errors += 1
-                except OSError as exc:
-                    if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOENT, errno.ESRCH):
+                            probe_errors += 1
+                        else:
+                            raise DiscoveryError(
+                                exc.errno,
+                                f"failed to probe tmux scope {scope_path}: {exc.strerror or exc}",
+                                str(scope_path),
+                            ) from exc
+                    finally:
+                        if sfd is not None:
+                            os.close(sfd)
+
+                if not candidates:
+                    if prefiltered:
+                        return prefiltered
+                    raise DiscoveryError(
+                        errno.EIO,
+                        f"all {len(entries)} tmux scope(s) in {app_slice_dir} failed to probe ({probe_errors} errors)",
+                        str(app_slice_dir),
+                    )
+
+                time.sleep(sample_sec)
+                t1 = time.monotonic()
+                sampled: list[ScopeInfo] = []
+                for name, before_u, u0_mono in candidates:
+                    scope_path = app_slice_dir / name
+                    sfd = cand_fds.pop(name, None)
+                    try:
+                        if sfd is None:
+                            sfd = _open_child_dir_fd(afd, name, scope_path)
+                        mem, anon, swap, psi, comms, cpu_a = _probe_scope_at(
+                            sfd, proc_root, want_anon=True, allow_no_psi=allow_no_psi,
+                            proc_fd_getter=_get_proc_fd,
+                        )
+                        if cpu_a is None:
+                            probe_errors += 1
+                        else:
+                            elapsed_u = max((t1 - u0_mono) * 1_000_000.0, 1.0)
+                            cpu_pct = max(0.0, (cpu_a - before_u) / elapsed_u * 100.0)
+                            sampled.append(ScopeInfo(name, scope_path, mem, anon, swap, cpu_pct, comms, False, psi, cpu_a, t1))
+                    except (FileNotFoundError, ProcessLookupError, ValueError):
                         probe_errors += 1
-                    else:
-                        raise DiscoveryError(
-                            exc.errno,
-                            f"failed to probe tmux scope {app_slice_dir / name}: {exc.strerror or exc}",
-                            str(app_slice_dir / name),
-                        ) from exc
-            if not cpu_before:
-                raise DiscoveryError(
-                    errno.EIO,
-                    f"all {len(entries)} tmux scope(s) in {app_slice_dir} failed to probe ({probe_errors} errors)",
-                    str(app_slice_dir),
-                )
-            time.sleep(sample_sec)
-            t1, self_parts, infos = time.monotonic(), Path(self_scope_name).parts if self_scope_name else (), []
-            elapsed_u = max((t1 - t0) * 1_000_000.0, 1.0)
-            for name, before_u in cpu_before.items():
-                try:
-                    with _dir_fd(Path(name), afd) as sfd:
-                        mem, anon, swap, psi, comms, cpu_a = _probe_scope_at(sfd, proc_root, want_anon=True, allow_no_psi=allow_no_psi)
-                    if cpu_a is None:
-                        probe_errors += 1
-                    else:
-                        infos.append(ScopeInfo(name, app_slice_dir / name, mem, anon, swap, max(0.0, (cpu_a - before_u) / elapsed_u * 100.0), comms, name in self_parts, psi, cpu_a, t1))
-                except (FileNotFoundError, ProcessLookupError, ValueError):
-                    probe_errors += 1
-                except OSError as exc:
-                    if exc.errno in (errno.ENOENT, errno.ESRCH):
-                        probe_errors += 1
-                    else:
-                        raise DiscoveryError(
-                            exc.errno,
-                            f"failed to probe tmux scope {app_slice_dir / name}: {exc.strerror or exc}",
-                            str(app_slice_dir / name),
-                        ) from exc
-            if not infos and probe_errors > 0:
-                raise DiscoveryError(
-                    errno.EIO,
-                    f"all {len(entries)} tmux scope(s) in {app_slice_dir} failed to probe ({probe_errors} errors)",
-                    str(app_slice_dir),
-                )
-            return infos
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOENT, errno.ESRCH):
+                            probe_errors += 1
+                        else:
+                            raise DiscoveryError(
+                                exc.errno,
+                                f"failed to probe tmux scope {scope_path}: {exc.strerror or exc}",
+                                str(scope_path),
+                            ) from exc
+                    finally:
+                        if sfd is not None:
+                            os.close(sfd)
+
+                infos = sorted([*prefiltered, *sampled], key=lambda s: s.name)
+                if not infos and probe_errors > 0:
+                    raise DiscoveryError(
+                        errno.EIO,
+                        f"all {len(entries)} tmux scope(s) in {app_slice_dir} failed to probe ({probe_errors} errors)",
+                        str(app_slice_dir),
+                    )
+                return infos
+            finally:
+                for leftover_fd in cand_fds.values():
+                    with contextlib.suppress(OSError):
+                        os.close(leftover_fd)
+                cand_fds.clear()
     except DiscoveryError:
         raise
     except OSError as exc:
@@ -588,7 +683,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
         before = read_mem_snapshot(allow_no_psi=a.allow_no_psi)
-        scopes = discover_tmux_scopes(app_slice, sample_sec=a.sample_sec, self_scope_name=read_self_cgroup_path(), allow_no_psi=a.allow_no_psi)
+        scopes = discover_tmux_scopes(
+            app_slice, sample_sec=a.sample_sec, self_scope_name=read_self_cgroup_path(),
+            allow_no_psi=a.allow_no_psi, keep_warm_mib=a.keep_warm_mib, protected_comms=protected,
+        )
     except DiscoveryError as exc:
         return _emit_cli_error(exc)
     except (OSError, ValueError) as exc:

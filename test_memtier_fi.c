@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <linux/io_uring.h>
 #include <linux/userfaultfd.h>
 #include <poll.h>
@@ -162,6 +163,9 @@ static _Atomic int fi_move_holes_eopnotsupp_hits = 0;
 static _Atomic int fi_pread_pagemap_eio_left = 0;
 static _Atomic int fi_pread_pagemap_eio_hits = 0;
 static _Atomic int fi_pread_pagemap_arm_on_rb_fail = 0;
+static _Atomic int fi_pagemap_scan_hits = 0;
+static _Atomic int fi_pagemap_scan_enotty_left = 0;
+static _Atomic int fi_pagemap_scan_enotty_hits = 0;
 static _Atomic int fi_move_mid_enomem_left = 0;
 static _Atomic int fi_move_mid_enomem_hits = 0;
 static _Atomic int fi_move_mid_armed = 0;
@@ -322,6 +326,9 @@ static void fi_reset_all(void) {
     atomic_store(&fi_pread_pagemap_eio_left, 0);
     atomic_store(&fi_pread_pagemap_eio_hits, 0);
     atomic_store(&fi_pread_pagemap_arm_on_rb_fail, 0);
+    atomic_store(&fi_pagemap_scan_hits, 0);
+    atomic_store(&fi_pagemap_scan_enotty_left, 0);
+    atomic_store(&fi_pagemap_scan_enotty_hits, 0);
     atomic_store(&fi_move_mid_enomem_left, 0);
     atomic_store(&fi_move_mid_enomem_hits, 0);
     atomic_store(&fi_move_mid_armed, 0);
@@ -481,6 +488,37 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+
+#ifdef PAGEMAP_SCAN
+    if (request == PAGEMAP_SCAN && fd > 2) {
+        atomic_fetch_add(&fi_pagemap_scan_hits, 1);
+        if (consume_budget(&fi_pagemap_scan_enotty_left, &fi_pagemap_scan_enotty_hits)) {
+            errno = ENOTTY;
+            return -1;
+        }
+        if (atomic_load(&fi_pread_pagemap_eio_left) > 0) {
+            char lp[64], target[256];
+            snprintf(lp, sizeof(lp), "/proc/self/fd/%d", fd);
+            ssize_t rl = readlink(lp, target, sizeof(target) - 1);
+            if (rl > 0) {
+                target[rl] = '\0';
+                if (strstr(target, "/pagemap") != NULL) {
+                    int sk = atomic_load(&fi_pread_pagemap_skip);
+                    while (sk > 0) {
+                        if (atomic_compare_exchange_weak(&fi_pread_pagemap_skip, &sk, sk - 1)) {
+                            return __real_ioctl(fd, request, arg);
+                        }
+                    }
+                    if (consume_budget(&fi_pread_pagemap_eio_left, &fi_pread_pagemap_eio_hits)) {
+                        errno = EIO;
+                        return -1;
+                    }
+                }
+            }
+        }
+        return __real_ioctl(fd, request, arg);
+    }
+#endif
 
     if (request == UFFDIO_WRITEPROTECT && arg != NULL) {
         struct uffdio_writeprotect *wp = (struct uffdio_writeprotect *)arg;
@@ -3178,6 +3216,11 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
     CHECK(atomic_load(&fi_move_rb_fail_hits) == 1 && pm_eio_hits >= 1,
           "vacuous FI-19c: expected rb_fail==1 && pagemap_eio>=1, got rb=%d pm_eio=%d",
           atomic_load(&fi_move_rb_fail_hits), pm_eio_hits);
+#ifdef PAGEMAP_SCAN
+    CHECK(atomic_load(&fi_pagemap_scan_hits) >= 2,
+          "vacuous FI-19c: expected PAGEMAP_SCAN fast path hits>=2, got %d",
+          atomic_load(&fi_pagemap_scan_hits));
+#endif
     atomic_store(&fi_pread_pagemap_eio_left, 0);
 
     int drc_c = tier_arena_destroy_checked(c);
@@ -3205,6 +3248,39 @@ static void test_fi19_r3_madv_pageout_and_pagemap_eio(const char *dir) {
     tier_arena_destroy(c_chk);
     unlink(path_c);
     fi_clear_tracked_paths();
+
+#ifdef PAGEMAP_SCAN
+    /* 19d: PAGEMAP_SCAN returning -ENOTTY at runtime falls back cleanly to pread(/proc/self/pagemap). */
+    fi_reset_all();
+    char path_d[512];
+    snprintf(path_d, sizeof(path_d), "%s/fi19d_scan_fallback.bin", dir);
+    unlink(path_d);
+    fi_track_path(path_d);
+    tier_arena_config_t cfg_d = {
+        .backing_path = path_d, .num_pages = 16, .page_size = page_size,
+        .dram_budget_pages = 8, .policy = PRED_POLICY_NONE, .io_queue_depth = 16,
+        .init_pattern_seed = 0x19D5EEDULL, .materialize_pattern = 1,
+        .unlink_on_close = 1, .engine_mode = TIER_ENGINE_COPY, .num_shards = 1,
+    };
+    tier_arena_t *ad = NULL;
+    CHECK(tier_arena_create(&cfg_d, &ad) == 0 && ad != NULL, "fi19d create failed");
+    uint64_t *bd = (uint64_t *)tier_arena_base(ad);
+    atomic_store(&fi_pagemap_scan_enotty_left, 1);
+    for (uint64_t p = 0; p < 16; p++) {
+        uint64_t tag = (p ^ 0x19D5EEDULL) * 0x9e3779b97f4a7c15ULL;
+        CHECK(bd[p * wpp] == tag && bd[p * wpp + wpp - 1] == ~tag, "fi19d read mismatch p=%" PRIu64, p);
+        bd[p * wpp] ^= 0x55AAULL;
+    }
+    CHECK(tier_arena_evict_all(ad) == 0, "fi19d evict_all failed");
+    CHECK(atomic_load(&fi_pagemap_scan_enotty_hits) == 1,
+          "vacuous FI-19d: expected ENOTTY fallback hit==1, got %d",
+          atomic_load(&fi_pagemap_scan_enotty_hits));
+    tier_arena_stats_t st_d;
+    tier_arena_get_stats(ad, &st_d);
+    CHECK(st_d.io_errors == 0, "FI-19d ENOTTY fallback recorded io_errors=%" PRIu64, st_d.io_errors);
+    tier_arena_destroy(ad);
+    fi_clear_tracked_paths();
+#endif
 
     printf("  [PASS] FI-19 (R3 M-1/Min2/Adv#3): COPY+MOVE MADV_PAGEOUT (sw=%d/%d mc0=%d/%d eop=%d pin=%d) + pagemap -EIO (pg=%" PRIu64 " hits=%d, SSD prior intact, rc=%d)\n",
            sw_a, sw_b, mc0_a, mc0_b, eop_hits, b_pin_hits, failed_pg, pm_eio_hits, drc_c);

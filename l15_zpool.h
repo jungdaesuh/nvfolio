@@ -11,8 +11,10 @@ extern "C" {
 /*
  * Fixed-budget L1.5 LZ4 compressed DRAM pool (Wave 2D).
  * Allocates all metadata, scratch, and log-structured ring storage upfront so
- * total DRAM footprint never exceeds max_bytes. Uses a 2 KiB strided entropy
- * pre-filter to bypass incompressible pages (<1.25x) and never drops dirty pages.
+ * total DRAM footprint never exceeds max_bytes. Uses a runtime-dispatched SIMD
+ * all-zero fast path (csz == 0, zero payload bytes), a 2 KiB strided entropy
+ * pre-filter to bypass incompressible pages (<1.25x), and paced incremental
+ * tail-segment eviction while never dropping dirty pages.
  */
 
 typedef struct l15_zpool l15_zpool_t;

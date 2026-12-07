@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <linux/io_uring.h>
 #include <linux/userfaultfd.h>
 #include <poll.h>
@@ -129,7 +130,7 @@ typedef struct tier_shard {
     uint32_t max_staged_limit, proactive_wb_cap, wp_probe_ctr, uffd_user_mode_only;
     uint16_t tid_probe_ewma[64];
     int unlink_on_close, persist_on_stop, l15_sync_drain, sticky_data_loss;
-    int uffd_a, uffd_e, cmd_efd, hint_efd, pagemap_fd, mgr_started, cmd_done, cmd_rc, mgr_dead;
+    int uffd_a, uffd_e, cmd_efd, hint_efd, pagemap_fd, pagemap_scan_ok, mgr_started, cmd_done, cmd_rc, mgr_dead;
     int pending_uffd, pending_cmd, pending_hint, pending_timeout;
     int uffd_poll_armed, cmd_poll_armed, hint_poll_armed, timeout_armed;
     _Atomic int sleeping;
@@ -396,9 +397,10 @@ static void block_async_signals(void) {
     (void)pthread_sigmask(SIG_BLOCK, &ss, NULL);
 }
 
-/* Fable M-1: Read /proc/self/pagemap entries for [addr, addr+len) (4 KiB-aligned).
- * Distinguishes present (bit 63) and swapped-out (bit 62) PTEs from genuine pte_none holes (0).
- * Fails closed (-EIO) on invalid fd, alignment/overflow error, short EOF, or syscall error. */
+/* Fable M-1: Read raw /proc/self/pagemap entries for [addr, addr+len) (4 KiB-aligned).
+ * Distinguishes present (bit 63), swapped-out (bit 62), and uffd-wp (bit 57) PTEs from
+ * genuine pte_none holes (0). Fails closed (-EIO) on invalid fd, alignment/overflow,
+ * short EOF, or syscall error. Kept as raw pread() for bit-57 verification and fallback. */
 static int pagemap_read_range(int pm_fd, const void *addr, size_t len,
                               uint64_t *entries, size_t n4k) {
     if (pm_fd < 0 || !addr || !entries || len == 0 || (len % 4096u) != 0) return -EIO;
@@ -431,44 +433,223 @@ static int pagemap_read_range(int pm_fd, const void *addr, size_t len,
     return 0;
 }
 
-/* Returns 1 if EVERY 4 KiB page in [addr, addr+len) is mapped (present OR swapped),
- * 0 if any is pte_none, -1 on pagemap error. */
-static int range_all_mapped(tier_shard_t *sh, const void *addr, size_t len) {
-    if (!sh || sh->pagemap_fd < 0) return -1;
-    uint64_t pm[256];
-    const uint8_t *p = (const uint8_t *)addr;
-    size_t off = 0;
-    while (off < len) {
-        size_t chunk = len - off;
-        if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
-        size_t n4k = chunk / 4096u;
-        if (pagemap_read_range(sh->pagemap_fd, p + off, chunk, pm, n4k) != 0) return -1;
-        for (size_t i = 0; i < n4k; i++) {
-            if ((pm[i] & PM_ENTRY_MAPPED) == 0) return 0;
-        }
-        off += chunk;
+/* Probe once per shard whether Linux 6.7+ PAGEMAP_SCAN ioctl is supported on pm_fd. */
+static int probe_pagemap_scan_support(int pm_fd, const void *probe_addr) {
+#ifdef PAGEMAP_SCAN
+    if (pm_fd < 0 || !probe_addr || (((uintptr_t)probe_addr) & 4095u) != 0) return 0;
+    struct page_region reg;
+    for (int tries = 0; tries < 4; tries++) {
+        struct pm_scan_arg sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.size = sizeof(sa);
+        sa.start = (uint64_t)(uintptr_t)probe_addr;
+        sa.end = sa.start + 4096u;
+        sa.vec = (uint64_t)(uintptr_t)&reg;
+        sa.vec_len = 1u;
+        sa.max_pages = 1u;
+        sa.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+        sa.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+        int rc = ioctl(pm_fd, PAGEMAP_SCAN, &sa);
+        if (rc >= 0) return 1;
+        if (errno == EINTR) continue;
+        return 0;
     }
-    return 1;
+    return 0;
+#else
+    (void)pm_fd; (void)probe_addr;
+    return 0;
+#endif
+}
+
+/* Populate entries[0..len/4096-1] with PM_ENTRY_PRESENT | PM_ENTRY_SWAPPED bits using
+ * Linux 6.7+ PAGEMAP_SCAN ioctl when available (auto-fallback to pread on ENOTTY/EINVAL/EOPNOTSUPP).
+ * Fails closed (-EIO) on any I/O error without silently bypassing to pread. */
+static int pagemap_read_mapped_range(tier_shard_t *sh, const void *addr, size_t len,
+                                     uint64_t *entries, size_t n4k) {
+    if (!sh || sh->pagemap_fd < 0 || !addr || !entries || len == 0 || (len % 4096u) != 0)
+        return -EIO;
+    uintptr_t va = (uintptr_t)addr;
+    if ((va & 4095u) != 0 || len > UINTPTR_MAX - va) return -EIO;
+    size_t expect = len / 4096u;
+    if (n4k < expect) return -EIO;
+#ifdef PAGEMAP_SCAN
+    if (sh->pagemap_scan_ok) {
+        memset(entries, 0, expect * sizeof(uint64_t));
+        uint64_t base = (uint64_t)va;
+        uint64_t cur = base;
+        uint64_t end = base + (uint64_t)len;
+        struct page_region regs[64];
+        int eagain_tries = 0;
+        while (cur < end) {
+            struct pm_scan_arg sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.size = sizeof(sa);
+            sa.start = cur;
+            sa.end = end;
+            sa.vec = (uint64_t)(uintptr_t)regs;
+            sa.vec_len = 64u;
+            sa.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+            sa.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+            int rc = ioctl(sh->pagemap_fd, PAGEMAP_SCAN, &sa);
+            if (rc < 0) {
+                int e = errno;
+                if (e == EINTR) continue;
+                if (e == EAGAIN && ++eagain_tries < 8) { sched_yield(); continue; }
+                if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP) {
+                    sh->pagemap_scan_ok = 0;
+                    return pagemap_read_range(sh->pagemap_fd, addr, len, entries, n4k);
+                }
+                return -EIO;
+            }
+            eagain_tries = 0;
+            for (int k = 0; k < rc; k++) {
+                if (regs[k].start < base || regs[k].end > end || regs[k].start >= regs[k].end)
+                    return -EIO;
+                uint64_t bits = 0;
+                if (regs[k].categories & PAGE_IS_PRESENT) bits |= PM_ENTRY_PRESENT;
+                if (regs[k].categories & PAGE_IS_SWAPPED) bits |= PM_ENTRY_SWAPPED;
+                size_t i0 = (size_t)((regs[k].start - base) >> 12);
+                size_t i1 = (size_t)((regs[k].end - base) >> 12);
+                for (size_t i = i0; i < i1; i++) entries[i] = bits;
+            }
+            if (sa.walk_end >= end) break;
+            if (sa.walk_end <= cur) return -EIO;
+            cur = sa.walk_end;
+        }
+        return 0;
+    }
+#endif
+    return pagemap_read_range(sh->pagemap_fd, addr, len, entries, n4k);
+}
+
+/* Returns 1 if EVERY 4 KiB page in [addr, addr+len) is mapped (present OR swapped),
+ * 0 if any is pte_none or unmapped VMA gap, -1 on pagemap error. */
+static int range_all_mapped(tier_shard_t *sh, const void *addr, size_t len) {
+    if (!sh || sh->pagemap_fd < 0 || !addr || len == 0 || (len % 4096u) != 0) return -1;
+    uintptr_t va = (uintptr_t)addr;
+    if ((va & 4095u) != 0 || len > UINTPTR_MAX - va) return -1;
+#ifdef PAGEMAP_SCAN
+    if (sh->pagemap_scan_ok) {
+        uint64_t cur = (uint64_t)va;
+        uint64_t end = cur + (uint64_t)len;
+        struct page_region regs[16];
+        int eagain_tries = 0;
+        while (cur < end) {
+            struct pm_scan_arg sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.size = sizeof(sa);
+            sa.start = cur;
+            sa.end = end;
+            sa.vec = (uint64_t)(uintptr_t)regs;
+            sa.vec_len = 16u;
+            sa.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+            /* return_mask=0 coalesces contiguous PRESENT+SWAPPED into one region while
+             * breaking on any pte_none hole or unmapped VMA gap. */
+            sa.return_mask = 0u;
+            int rc = ioctl(sh->pagemap_fd, PAGEMAP_SCAN, &sa);
+            if (rc < 0) {
+                int e = errno;
+                if (e == EINTR) continue;
+                if (e == EAGAIN && ++eagain_tries < 8) { sched_yield(); continue; }
+                if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP) {
+                    sh->pagemap_scan_ok = 0;
+                    goto fallback_pread;
+                }
+                return -1;
+            }
+            eagain_tries = 0;
+            if (rc == 0) return 0;
+            for (int k = 0; k < rc; k++) {
+                if (regs[k].start != cur) return 0;
+                if (regs[k].end <= cur || regs[k].end > end) return -1;
+                cur = regs[k].end;
+            }
+            if (cur < end && sa.walk_end >= end) return 0;
+            if (sa.walk_end < cur) return -1;
+        }
+        return 1;
+    }
+fallback_pread:
+#endif
+    {
+        uint64_t pm[256];
+        const uint8_t *p = (const uint8_t *)addr;
+        size_t off = 0;
+        while (off < len) {
+            size_t chunk = len - off;
+            if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
+            size_t n4k = chunk / 4096u;
+            if (pagemap_read_range(sh->pagemap_fd, p + off, chunk, pm, n4k) != 0) return -1;
+            for (size_t i = 0; i < n4k; i++) {
+                if ((pm[i] & PM_ENTRY_MAPPED) == 0) return 0;
+            }
+            off += chunk;
+        }
+        return 1;
+    }
 }
 
 /* Returns 1 if ANY 4 KiB page in [addr, addr+len) is mapped (present OR swapped),
  * 0 if ALL are pte_none, -1 on pagemap error. */
 static int range_any_mapped(tier_shard_t *sh, const void *addr, size_t len) {
-    if (!sh || sh->pagemap_fd < 0) return -1;
-    uint64_t pm[256];
-    const uint8_t *p = (const uint8_t *)addr;
-    size_t off = 0;
-    while (off < len) {
-        size_t chunk = len - off;
-        if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
-        size_t n4k = chunk / 4096u;
-        if (pagemap_read_range(sh->pagemap_fd, p + off, chunk, pm, n4k) != 0) return -1;
-        for (size_t i = 0; i < n4k; i++) {
-            if ((pm[i] & PM_ENTRY_MAPPED) != 0) return 1;
+    if (!sh || sh->pagemap_fd < 0 || !addr || len == 0 || (len % 4096u) != 0) return -1;
+    uintptr_t va = (uintptr_t)addr;
+    if ((va & 4095u) != 0 || len > UINTPTR_MAX - va) return -1;
+#ifdef PAGEMAP_SCAN
+    if (sh->pagemap_scan_ok) {
+        uint64_t cur = (uint64_t)va;
+        uint64_t end = cur + (uint64_t)len;
+        struct page_region reg;
+        int eagain_tries = 0;
+        while (cur < end) {
+            struct pm_scan_arg sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.size = sizeof(sa);
+            sa.start = cur;
+            sa.end = end;
+            sa.vec = (uint64_t)(uintptr_t)&reg;
+            sa.vec_len = 1u;
+            sa.max_pages = 1u;
+            sa.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+            sa.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+            int rc = ioctl(sh->pagemap_fd, PAGEMAP_SCAN, &sa);
+            if (rc > 0) return 1;
+            if (rc == 0) {
+                if (sa.walk_end >= end) return 0;
+                if (sa.walk_end <= cur) return -1;
+                cur = sa.walk_end;
+                eagain_tries = 0;
+                continue;
+            }
+            int e = errno;
+            if (e == EINTR) continue;
+            if (e == EAGAIN && ++eagain_tries < 8) { sched_yield(); continue; }
+            if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP) {
+                sh->pagemap_scan_ok = 0;
+                goto fallback_pread;
+            }
+            return -1;
         }
-        off += chunk;
+        return 0;
     }
-    return 0;
+fallback_pread:
+#endif
+    {
+        uint64_t pm[256];
+        const uint8_t *p = (const uint8_t *)addr;
+        size_t off = 0;
+        while (off < len) {
+            size_t chunk = len - off;
+            if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
+            size_t n4k = chunk / 4096u;
+            if (pagemap_read_range(sh->pagemap_fd, p + off, chunk, pm, n4k) != 0) return -1;
+            for (size_t i = 0; i < n4k; i++) {
+                if ((pm[i] & PM_ENTRY_MAPPED) != 0) return 1;
+            }
+            off += chunk;
+        }
+        return 0;
+    }
 }
 
 /* M3 / M8 / M-1: Retry MADV_DONTNEED (whole-range then per-4K) and verify via /proc/self/pagemap
@@ -496,7 +677,7 @@ static int unmap_range_verified(void *addr, size_t len, tier_shard_t *sh) {
         if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
         size_t n4k = chunk / 4096u;
         int pm_ok = (sh && sh->pagemap_fd >= 0 &&
-                     pagemap_read_range(sh->pagemap_fd, p + off, chunk, pm, n4k) == 0);
+                     pagemap_read_mapped_range(sh, p + off, chunk, pm, n4k) == 0);
         for (size_t i = 0; i < n4k; i++) {
             if (pm_ok && (pm[i] & PM_ENTRY_MAPPED) == 0) continue;
             size_t sub_off = off + i * 4096u;
@@ -534,18 +715,23 @@ static int snapshot_arena_folio_safe(tier_shard_t *sh, uint8_t *dst, const uint8
         pm = malloc(n4k * sizeof(uint64_t));
         if (!pm) return -EIO;
     }
-    int rc = pagemap_read_range(sh->pagemap_fd, src, page_size, pm, n4k);
+    int rc = pagemap_read_mapped_range(sh, src, page_size, pm, n4k);
     if (rc != 0) {
         if (pm != stack_pm) free(pm);
         return -EIO;
     }
-    for (size_t i = 0; i < n4k; i++) {
+    for (size_t i = 0; i < n4k; ) {
+        int mapped = (pm[i] & PM_ENTRY_MAPPED) != 0;
+        size_t j = i + 1u;
+        while (j < n4k && (((pm[j] & PM_ENTRY_MAPPED) != 0) == mapped)) j++;
         size_t off = i * 4096u;
-        if (pm[i] & PM_ENTRY_MAPPED) {
-            snapshot_detached_page(dst + off, src + off, 4096u);
+        size_t run_bytes = (j - i) * 4096u;
+        if (mapped) {
+            snapshot_detached_page(dst + off, src + off, run_bytes);
         } else {
-            memset(dst + off, 0, 4096u);
+            memset(dst + off, 0, run_bytes);
         }
+        i = j;
     }
     if (pm != stack_pm) free(pm);
     return 0;
@@ -580,8 +766,8 @@ static int stitch_split_folio(tier_shard_t *sh,
             return -EFAULT;
         }
     }
-    int r_src = pagemap_read_range(sh->pagemap_fd, src_folio, page_size, pm_src, n4k);
-    int r_dst = (r_src == 0) ? pagemap_read_range(sh->pagemap_fd, dst_folio, page_size, pm_dst, n4k) : -EIO;
+    int r_src = pagemap_read_mapped_range(sh, src_folio, page_size, pm_src, n4k);
+    int r_dst = (r_src == 0) ? pagemap_read_mapped_range(sh, dst_folio, page_size, pm_dst, n4k) : -EIO;
     if (r_src != 0 || r_dst != 0) {
         if (pm_src != stack_src) free(pm_src);
         if (pm_dst != stack_dst) free(pm_dst);
@@ -1045,6 +1231,42 @@ static int flush_io_shard(tier_shard_t *sh) {
     return -EAGAIN;
 }
 
+/* Bounded background writeback concurrency: halve proactive writebacks while demand
+ * reads or ready installs are active so dirty flushes never stall foreground page-ins. */
+static inline uint32_t active_bg_wb_cap(const tier_shard_t *sh) {
+    uint32_t base_cap = sh->proactive_wb_cap;
+    if (sh->fetching_count > 0 || sh->queues[Q_INSTALL].count > 0) {
+        uint32_t half_res = (sh->wb_reserve / 2u > 1u) ? (sh->wb_reserve / 2u) : 1u;
+        uint32_t half_pro = (base_cap / 2u > 1u) ? (base_cap / 2u) : 1u;
+        return (half_res < half_pro) ? half_res : half_pro;
+    }
+    return base_cap;
+}
+
+/* Event-driven backoff for transient fault/capacity stalls: wakes immediately (~0.5 us)
+ * on any incoming CQE, control command, cross-shard hint, or peer fault instead of
+ * stalling blindly in usleep(). */
+static void shard_backoff_wait_us(tier_shard_t *sh, uint32_t timeout_us) {
+    if (!sh || timeout_us == 0u) return;
+    if (sh->engine == TIER_ENGINE_MOVE && sh->uffd_poll_armed && sh->cmd_poll_armed &&
+        (sh->hint_efd < 0 || sh->hint_poll_armed)) {
+        int rc = io_engine_wait_cqes_timeout(sh->io, 1u, timeout_us);
+        if (rc >= 0 || rc == -ETIME || rc == -EINTR) return;
+    }
+    struct pollfd pfds[4];
+    nfds_t nf = 0;
+    int io_fd = io_engine_fd(sh->io);
+    if (io_fd >= 0) pfds[nf++] = (struct pollfd){.fd = io_fd, .events = POLLIN};
+    if (sh->cmd_efd >= 0) pfds[nf++] = (struct pollfd){.fd = sh->cmd_efd, .events = POLLIN};
+    if (sh->uffd_a >= 0) pfds[nf++] = (struct pollfd){.fd = sh->uffd_a, .events = POLLIN};
+    if (sh->hint_efd >= 0) pfds[nf++] = (struct pollfd){.fd = sh->hint_efd, .events = POLLIN};
+    if (nf == 0) { sched_yield(); return; }
+    int ms = (int)((timeout_us + 999u) / 1000u);
+    if (ms < 1) ms = 1;
+    int prc = poll(pfds, nf, ms);
+    if (prc < 0 && errno != EINTR) sched_yield();
+}
+
 static int wait_and_drain_io(tier_shard_t *sh, int wait_ms) {
     int rc = flush_io_shard(sh);
     if (sh->engine == TIER_ENGINE_COPY) {
@@ -1057,7 +1279,7 @@ static int wait_and_drain_io(tier_shard_t *sh, int wait_ms) {
     } else {
         drain_cqes_move(sh);
         if (wait_ms > 0 && (sh->fetching_count > 0 || sh->wb_in_flight_count > 0)) {
-            int wrc = io_engine_wait_cqes(sh->io, 1);
+            int wrc = io_engine_wait_cqes_timeout(sh->io, 1u, (uint32_t)wait_ms * 1000u);
             (void)wrc;
             drain_cqes_move(sh);
         }
@@ -1312,6 +1534,7 @@ static int l15_spill_cb(uint64_t lp, int is_dirty, const void *raw_page, void *c
         if (ws >= 0) {
             sh->slot_in_use[ws] = 1;
             memcpy(iobuf_ptr(sh, ws), raw_page, sh->page_size);
+            io_engine_set_next_prio(sh->io, IO_PRIO_WRITEBACK);
             if (io_engine_submit_write_ext(sh->io, g_pg, iobuf_ptr(sh, ws), 0u,
                                            (uint32_t)sh->page_size, TAG_WRITE_BIT | lp) == 0) {
                 page_meta_t *m = &sh->meta[lp];
@@ -1546,6 +1769,7 @@ static void finalize_detached_victim(tier_shard_t *sh, uint64_t lp, int wb_slot,
     }
 
     uint64_t g_pg = local_to_global(sh, lp);
+    io_engine_set_next_prio(sh->io, IO_PRIO_WRITEBACK);
     int wrc = io_engine_submit_write_ext(sh->io, g_pg, buf + byte_off, byte_off, wr_len,
                                          TAG_WRITE_BIT | lp);
     if (wrc != 0) {
@@ -1971,7 +2195,7 @@ static uint32_t evict_move_batch(tier_shard_t *sh, queue_id_t qid, uint64_t prot
                     size_t chunk = sh->page_size - off;
                     if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
                     size_t n4k = chunk / 4096u;
-                    if (pagemap_read_range(sh->pagemap_fd, ib + off, chunk, pm, n4k) != 0) {
+                    if (pagemap_read_mapped_range(sh, ib + off, chunk, pm, n4k) != 0) {
                         zfail = 1;
                         break;
                     }
@@ -2134,8 +2358,16 @@ static void proactive_evict_move(tier_shard_t *sh) {
     if (sh->empty_bm.count < 4u && sh->resident_pages < sh->l1_budget_pages) return;
     if (sh->empty_bm.count == 0) return;
 
+    uint32_t wb_cap = active_bg_wb_cap(sh);
+    if (sh->resident_pages < sh->l1_budget_pages && sh->wb_in_flight_count >= wb_cap) return;
+
     uint32_t want = (uint32_t)(sh->resident_pages - target);
     if (want > sh->empty_bm.count) want = sh->empty_bm.count;
+    if ((sh->fetching_count > 0 || sh->queues[Q_INSTALL].count > 0) &&
+        sh->wb_in_flight_count < wb_cap) {
+        uint32_t wb_room = wb_cap - (uint32_t)sh->wb_in_flight_count;
+        if (want > wb_room) want = wb_room;
+    }
     uint32_t ev = evict_move_batch(sh, Q_CLEAN_OLD, sh->last_demand_lp, want, 0);
     if (ev > 0) (void)flush_io_shard(sh);
 }
@@ -2167,7 +2399,7 @@ static void install_rescue_heap_move(tier_shard_t *sh, uint64_t lp) {
         sh->stats.capacity_refusals++;
         m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE);
         q_push(sh, Q_RESCUE, lp);
-        if (had_w) { usleep(1000); (void)uffd_wake_page(sh, lp); }
+        if (had_w) { shard_backoff_wait_us(sh, 1000u); (void)uffd_wake_page(sh, lp); }
         return;
     }
 
@@ -2208,7 +2440,7 @@ static void install_rescue_heap_move(tier_shard_t *sh, uint64_t lp) {
     }
     m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE);
     q_push(sh, Q_RESCUE, lp);
-    if (had_w) { usleep(1000); (void)uffd_wake_page(sh, lp); }
+    if (had_w) { shard_backoff_wait_us(sh, 1000u); (void)uffd_wake_page(sh, lp); }
 }
 
 static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch) {
@@ -2242,7 +2474,7 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
                 m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE);
                 m->flags |= (uint16_t)(FL_RESCUE_SLOT | FL_KNOWN_DIRTY);
                 q_push(sh, Q_RESCUE, lp);
-                if (had_w) { usleep(1000); (void)uffd_wake_page(sh, lp); }
+                if (had_w) { shard_backoff_wait_us(sh, 1000u); (void)uffd_wake_page(sh, lp); }
                 return;
             }
         }
@@ -2321,7 +2553,7 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
                     m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE);
                     m->flags |= (uint16_t)(FL_RESCUE_SLOT | FL_KNOWN_DIRTY);
                     q_push(sh, Q_RESCUE, lp);
-                    usleep(1000);
+                    shard_backoff_wait_us(sh, 1000u);
                     (void)uffd_wake_page(sh, lp);
                     return;
                 }
@@ -2351,7 +2583,7 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
                 m->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE);
                 m->flags |= (uint16_t)(FL_RESCUE_SLOT | FL_KNOWN_DIRTY);
                 q_push(sh, Q_RESCUE, lp);
-                if (had_w) { usleep(1000); (void)uffd_wake_page(sh, lp); }
+                if (had_w) { shard_backoff_wait_us(sh, 1000u); (void)uffd_wake_page(sh, lp); }
                 return;
             }
         }
@@ -2390,7 +2622,7 @@ static void install_single_move(tier_shard_t *sh, uint64_t lp, int from_prefetch
     if (need_save && !stitch_err) {
         if (persist_dirty_buf(sh, lp, sh->stitch_buf, 1) != 0) {
             (void)retain_dirty_buf_in_rescue(sh, lp, sh->stitch_buf, slot, ue == 0, !was_resc, was_resc);
-            if (had_w) { usleep(1000); (void)uffd_wake_page(sh, lp); }
+            if (had_w) { shard_backoff_wait_us(sh, 1000u); (void)uffd_wake_page(sh, lp); }
             return;
         }
     }
@@ -2540,6 +2772,14 @@ static int try_load_from_l15(tier_shard_t *sh, uint64_t lp, int slot) {
     if (was_dirty) {
         /* #50 TLC invariant: keep original SSD baseline digest + FL_KNOWN_DIRTY! */
         sh->meta[lp].flags |= FL_KNOWN_DIRTY;
+    } else if (!(sh->meta[lp].flags & FL_KNOWN_DIRTY)) {
+        /* Clean L1.5 promotion: sh->digests[lp] already matches both L1.5 and NVMe. */
+#ifdef MEMTIER_DEBUG_INVARIANTS
+        uint64_t verify_mask = diff_digest_safe(sh, iobuf_ptr(sh, slot), lp);
+        INV_CHECK(verify_mask == 0,
+                  "clean L1.5 digest drift lp=%llu mask=0x%llx",
+                  (unsigned long long)lp, (unsigned long long)verify_mask);
+#endif
     } else {
         sh->meta[lp].flags &= (uint16_t)~FL_KNOWN_DIRTY;
         compute_digest_safe(sh, iobuf_ptr(sh, slot), lp);
@@ -2629,6 +2869,7 @@ static void fetch_local_candidates_move(tier_shard_t *sh,
                         uint64_t gj = g0 + j;
                         int sj = s0 + (int)j;
                         if (j + 1u < try_k && io_engine_can_coalesce(sh->io, gj, gj + 1u)) {
+                            io_engine_set_next_prio(sh->io, IO_PRIO_PREFETCH);
                             if (io_engine_submit_read_ext(sh->io, gj, iobuf_ptr(sh, sj), 0u,
                                                           (uint32_t)(sh->page_size * 2u),
                                                           TAG_COALESCE_BIT | lpj) == 0) {
@@ -2649,6 +2890,7 @@ static void fetch_local_candidates_move(tier_shard_t *sh,
                             hit_err = 1;
                             break;
                         }
+                        io_engine_set_next_prio(sh->io, IO_PRIO_PREFETCH);
                         if (io_engine_submit_read_ext(sh->io, gj, iobuf_ptr(sh, sj), 0u,
                                                       (uint32_t)sh->page_size, lpj) == 0) {
                             page_meta_t *p0 = &sh->meta[lpj];
@@ -2677,6 +2919,7 @@ static void fetch_local_candidates_move(tier_shard_t *sh,
 
         int slot = move_alloc_full_slot(sh);
         if (slot < 0) break;
+        io_engine_set_next_prio(sh->io, IO_PRIO_PREFETCH);
         if (io_engine_submit_read_ext(sh->io, local_to_global(sh, lp), iobuf_ptr(sh, slot),
                                       0u, (uint32_t)sh->page_size, lp) != 0) {
             move_release_slot(sh, slot, 1, 1, 0);
@@ -2843,7 +3086,7 @@ static void handle_missing_move(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                     m->state = PG_ON_SSD;
                     continue;
                 }
-                usleep(1000);
+                shard_backoff_wait_us(sh, 1000u);
                 (void)uffd_wake_page(sh, lp);
                 return;
             }
@@ -2870,7 +3113,7 @@ static void handle_missing_move(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                 size_t chunk = sh->page_size - off;
                 if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
                 size_t n4k = chunk / 4096u;
-                if (pagemap_read_range(sh->pagemap_fd, pg_ptr + off, chunk, pm, n4k) != 0) {
+                if (pagemap_read_mapped_range(sh, pg_ptr + off, chunk, pm, n4k) != 0) {
                     sh->stats.io_errors++;
                     sh->stats.capacity_refusals++;
                     copy_err = 1;
@@ -2934,6 +3177,7 @@ static void handle_missing_move(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
             return;
         }
 
+        io_engine_set_next_prio(sh->io, IO_PRIO_DEMAND);
         int rc = io_engine_submit_read_ext(sh->io, g_pg, iobuf_ptr(sh, slot),
                                            0u, (uint32_t)sh->page_size, lp);
         for (int r = 0; (rc == -EAGAIN || rc == -EBUSY) &&
@@ -2944,6 +3188,7 @@ static void handle_missing_move(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                 rc = -EINTR;
                 break;
             }
+            io_engine_set_next_prio(sh->io, IO_PRIO_DEMAND);
             rc = io_engine_submit_read_ext(sh->io, g_pg, iobuf_ptr(sh, slot),
                                            0u, (uint32_t)sh->page_size, lp);
         }
@@ -3216,7 +3461,7 @@ static void handle_wp_move(tier_shard_t *sh, uint64_t lp) {
                 ghost_clear_nonres(sh, lp);
             }
         } else {
-            usleep(1000);
+            shard_backoff_wait_us(sh, 1000u);
         }
         (void)uffd_wake_page(sh, lp);
         return;
@@ -3235,12 +3480,19 @@ static void handle_wp_move(tier_shard_t *sh, uint64_t lp) {
     (void)uffd_wake_page(sh, lp);
 }
 
-static void handle_uffd_events_move(tier_shard_t *sh) {
+/* Drain up to 4 batches (128 faults, CE-8) stopping on the first -EAGAIN or short read.
+ * Returns 1 if the 4-batch cap was hit (more faults may remain queued), 0 when drained. */
+static int handle_uffd_events_move(tier_shard_t *sh) {
     struct uffd_msg msgs[32];
     uint64_t base_addr = (uint64_t)(uintptr_t)sh->arena_base;
+    int eintr_tries = 0;
     for (int batch = 0; batch < 4; batch++) { /* CE-8: bounded batch <= 128/tick */
         ssize_t n = read(sh->uffd_a, msgs, sizeof(msgs));
-        if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR && ++eintr_tries < 16) { batch--; continue; }
+            return 0;
+        }
+        eintr_tries = 0;
         size_t cnt = (size_t)n / sizeof(struct uffd_msg);
         for (size_t i = 0; i < cnt; i++) {
             if (msgs[i].event != UFFD_EVENT_PAGEFAULT) continue;
@@ -3256,46 +3508,43 @@ static void handle_uffd_events_move(tier_shard_t *sh) {
                 handle_missing_move(sh, lp, tid, (msgs[i].arg.pagefault.flags & UFFD_PAGEFAULT_FLAG_WRITE) != 0);
             }
         }
-        if (cnt < 32u) break;
+        if (cnt < 32u) return 0;
     }
+    return 1;
 }
 
 static void *manager_loop_move(void *arg) {
     tier_shard_t *sh = (tier_shard_t *)arg;
     block_async_signals();
     (void)ensure_ctrl_polls_armed(sh);
+    int hot_prev = 0;
 
     for (;;) {
-        int woke = 0;
-        for (int spin = 0; spin < 32; spin++) {
-            drain_cqes_move(sh);
-            if (sh->pending_uffd || sh->pending_cmd || sh->pending_hint || sh->pending_timeout ||
-                sh->queues[Q_INSTALL].count > 0 || shard_has_hints(sh)) {
-                woke = 1;
-                break;
-            }
-            struct uffd_msg peek_msg[32];
-            ssize_t rn = read(sh->uffd_a, peek_msg, sizeof(peek_msg));
-            if (rn > 0) {
-                uint64_t base_addr = (uint64_t)(uintptr_t)sh->arena_base;
-                size_t cnt = (size_t)rn / sizeof(struct uffd_msg);
-                for (size_t i = 0; i < cnt; i++) {
-                    if (peek_msg[i].event != UFFD_EVENT_PAGEFAULT) continue;
-                    uint64_t addr = peek_msg[i].arg.pagefault.address;
-                    if (addr < base_addr || addr >= base_addr + sh->total_bytes) continue;
-                    uint64_t lp = 0;
-                    if (!global_to_local(sh, (addr - base_addr) / sh->page_size, &lp)) continue;
-                    uint32_t tid = peek_msg[i].arg.pagefault.feat.ptid;
-                    if (peek_msg[i].arg.pagefault.flags & UFFD_PAGEFAULT_FLAG_WP) handle_wp_move(sh, lp);
-                    else handle_missing_move(sh, lp, tid, (peek_msg[i].arg.pagefault.flags & UFFD_PAGEFAULT_FLAG_WRITE) != 0);
-                }
-                woke = 1;
-                break;
-            }
-            if (sh->fetching_count == 0 && sh->wb_in_flight_count == 0 && spin >= 4) break;
-        }
+        drain_cqes_move(sh);
+        int has_work = (sh->pending_uffd || sh->pending_cmd || sh->pending_hint ||
+                        sh->pending_timeout || sh->queues[Q_INSTALL].count > 0 ||
+                        shard_has_hints(sh));
 
-        if (!woke) {
+        /* Brief zero-syscall userspace poll on CQ/TASKRUN/hints only while I/O or a fault
+         * burst is active — avoids 6-10 us scheduler sleep/wake IPIs with ZERO read(uffd) spins. */
+        if (!has_work && (hot_prev || sh->fetching_count > 0 || sh->wb_in_flight_count > 0)) {
+            int max_spin = (sh->fetching_count > 0 || sh->wb_in_flight_count > 0) ? 128 : 32;
+            for (int spin = 0; spin < max_spin; spin++) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+                drain_cqes_move(sh);
+                if (sh->pending_uffd || sh->pending_cmd || sh->pending_hint ||
+                    sh->pending_timeout || sh->queues[Q_INSTALL].count > 0 ||
+                    shard_has_hints(sh)) {
+                    has_work = 1;
+                    break;
+                }
+            }
+        }
+        hot_prev = 0;
+
+        if (!has_work) {
             /* Guarantee all multishot polls & timeout are armed before blocking in io_uring_enter! */
             int all_armed = ensure_ctrl_polls_armed(sh);
             if (!all_armed && (sh->fetching_count > 0 || sh->wb_in_flight_count > 0)) {
@@ -3307,9 +3556,10 @@ static void *manager_loop_move(void *arg) {
                 sh->queues[Q_INSTALL].count > 0 || shard_has_hints(sh)) {
                 /* Work arrived while arming polls; skip sleep! */
             } else if (!all_armed) {
-                /* SQ still transiently full; yield briefly instead of sleeping without ctrl polls! */
-                usleep(100);
+                /* SQ still transiently full; wait on ring CQEs up to 100 us instead of blind sleep! */
+                (void)io_engine_wait_cqes_timeout(sh->io, 1u, 100u);
                 drain_cqes_move(sh);
+                if (!sh->uffd_poll_armed) sh->pending_uffd = 1;
             } else {
                 atomic_store_explicit(&sh->sleeping, 1, memory_order_seq_cst);
                 if (shard_has_hints(sh)) {
@@ -3320,7 +3570,23 @@ static void *manager_loop_move(void *arg) {
                     atomic_store_explicit(&sh->sleeping, 0, memory_order_relaxed);
                     if (wrc < 0) {
                         if (wrc == -EINTR) continue;
-                        if (wrc == -ENOMEM || wrc == -EAGAIN) { usleep(1000); continue; }
+                        if (wrc == -ENOMEM || wrc == -EAGAIN) {
+                            struct pollfd pfds[4];
+                            nfds_t nf = 0;
+                            pfds[nf++] = (struct pollfd){.fd = io_engine_fd(sh->io), .events = POLLIN};
+                            pfds[nf++] = (struct pollfd){.fd = sh->cmd_efd, .events = POLLIN};
+                            pfds[nf++] = (struct pollfd){.fd = sh->uffd_a, .events = POLLIN};
+                            if (sh->hint_efd >= 0) pfds[nf++] = (struct pollfd){.fd = sh->hint_efd, .events = POLLIN};
+                            int prc = poll(pfds, nf, 1);
+                            if (prc > 0) {
+                                if (pfds[1].revents & POLLIN) sh->pending_cmd = 1;
+                                if (pfds[2].revents & POLLIN) sh->pending_uffd = 1;
+                                if (nf == 4 && (pfds[3].revents & POLLIN)) sh->pending_hint = 1;
+                            } else if (prc < 0 && errno != EINTR) {
+                                sched_yield();
+                            }
+                            continue;
+                        }
                         pthread_mutex_lock(&sh->ctrl_mu);
                         sh->mgr_dead = 1; sh->cmd_rc = wrc; sh->cmd_done = 1;
                         pthread_cond_broadcast(&sh->ctrl_cv);
@@ -3344,10 +3610,12 @@ static void *manager_loop_move(void *arg) {
 
         process_ready_installs_move(sh);
         if (do_uffd) {
-            handle_uffd_events_move(sh);
+            hot_prev = 1;
+            if (handle_uffd_events_move(sh)) sh->pending_uffd = 1;
             process_ready_installs_move(sh);
         }
         if (do_hint || shard_has_hints(sh)) {
+            hot_prev = 1;
             if (do_hint && sh->hint_efd >= 0) {
                 uint64_t v = 0; ssize_t ig = read(sh->hint_efd, &v, sizeof(v)); (void)ig;
             }
@@ -3492,6 +3760,7 @@ static int start_writeback_copy(tier_shard_t *sh, uint64_t lp, int for_evict) {
         io_engine_free_buf(sh->io, wb_slot);
         return -EIO;
     }
+    io_engine_set_next_prio(sh->io, IO_PRIO_WRITEBACK);
     if ((rc = io_engine_submit_write(sh->io, local_to_global(sh, lp), wb_slot, TAG_WRITE_BIT | lp)) != 0) {
         if (uffd_wp_page(sh, lp, 0) != 0) { sh->stats.io_errors++; m->flags |= FL_WP_STUCK; }
         io_engine_free_buf(sh->io, wb_slot);
@@ -3559,9 +3828,14 @@ static void proactive_clean_copy(tier_shard_t *sh) {
     if (c_floor < 4u) c_floor = 4u;
     uint64_t pf_guard = (uint64_t)sh->max_prefetch_depth * 2u;
     if (sh->resident_pages < warm_wm || sh->queues[Q_CLEAN_OLD].count >= c_floor) return;
+    if ((sh->fetching_count > 0 || sh->queues[Q_INSTALL].count > 0) &&
+        sh->queues[Q_CLEAN_OLD].count > 0) {
+        return;
+    }
+    uint32_t wb_cap = active_bg_wb_cap(sh);
     int kicked = 0;
     while (kicked < 4 && sh->queues[Q_DIRTY].count > pf_guard &&
-           sh->wb_in_flight_count < sh->proactive_wb_cap &&
+           sh->wb_in_flight_count < wb_cap &&
            (sh->queues[Q_CLEAN_OLD].count + sh->queues[Q_CLEANING].count) < c_floor) {
         int64_t v = pick_victim(sh, Q_DIRTY, UINT64_MAX, 1);
         if (v < 0 || start_writeback_copy(sh, (uint64_t)v, 0) != 1) break;
@@ -3591,7 +3865,10 @@ static void enforce_budget_copy(tier_shard_t *sh, uint64_t target_max, uint64_t 
             int rc = start_writeback_copy(sh, (uint64_t)v, 1);
             if (rc == 1) {
                 kicked++;
-                if (target_max > 0 && sh->wb_in_flight_count >= sh->wb_reserve) break;
+                uint32_t wb_lim = (sh->fetching_count > 0)
+                                      ? ((sh->wb_reserve / 2u > 1u) ? (sh->wb_reserve / 2u) : 1u)
+                                      : sh->wb_reserve;
+                if (target_max > 0 && sh->wb_in_flight_count >= wb_lim) break;
             } else if (rc == -EAGAIN || rc == -EBUSY) { saw_busy = 1; break; }
             else if (rc < 0) { sh->stats.io_errors++; q_remove(sh, (uint64_t)v); q_push(sh, Q_DIRTY, (uint64_t)v); }
         }
@@ -3734,6 +4011,7 @@ static void launch_prefetch_wave_copy(tier_shard_t *sh, uint32_t tid, uint64_t t
         }
         int slot = copy_read_buf_alloc(sh);
         if (slot < 0) break;
+        io_engine_set_next_prio(sh->io, IO_PRIO_PREFETCH);
         if (io_engine_submit_read(sh->io, local_to_global(sh, lp), slot, lp) != 0) { copy_read_buf_free(sh, slot); break; }
         pm->state = PG_FETCHING; pm->rd_slot = slot; pm->last_tid = tid; pm->pred_prev = prev_for[i];
         pm->flags &= (uint16_t)~(FL_DEMAND_WAITER | FL_IS_SENTINEL | FL_DEMAND_WRITE);
@@ -3782,7 +4060,7 @@ static void handle_missing_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                     m->state = PG_ON_SSD;
                     continue;
                 }
-                usleep(1000);
+                shard_backoff_wait_us(sh, 1000u);
                 (void)uffd_wake_page(sh, lp);
                 return;
             }
@@ -3825,7 +4103,7 @@ static void handle_missing_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                 size_t chunk = sh->page_size - off;
                 if (chunk > sizeof(pm) / sizeof(pm[0]) * 4096u) chunk = sizeof(pm) / sizeof(pm[0]) * 4096u;
                 size_t n4k = chunk / 4096u;
-                if (pagemap_read_range(sh->pagemap_fd, pg_ptr + off, chunk, pm, n4k) != 0) {
+                if (pagemap_read_mapped_range(sh, pg_ptr + off, chunk, pm, n4k) != 0) {
                     sh->stats.io_errors++;
                     sh->stats.capacity_refusals++;
                     copy_err = 1;
@@ -3872,6 +4150,7 @@ static void handle_missing_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
             continue;
         }
         sh->stats.demand_missing_faults++;
+        io_engine_set_next_prio(sh->io, IO_PRIO_DEMAND);
         int rc = io_engine_submit_read(sh->io, g_pg, slot, lp);
         for (int r = 0; (rc == -EAGAIN || rc == -EBUSY) &&
                         (sh->fetching_count > 0 || sh->wb_in_flight_count > 0) && r < 8; r++) {
@@ -3881,6 +4160,7 @@ static void handle_missing_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid, int
                 rc = -EINTR;
                 break;
             }
+            io_engine_set_next_prio(sh->io, IO_PRIO_DEMAND);
             rc = io_engine_submit_read(sh->io, g_pg, slot, lp);
         }
         if (rc == -EINTR && (m->state != PG_ON_SSD || (m->flags & FL_WB_IN_FLIGHT))) continue;
@@ -3912,7 +4192,7 @@ static void handle_wp_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid) {
             m->flags &= (uint16_t)~(FL_GHOST_MAPPED | FL_WP_STUCK | FL_WP_PROBE);
             m->state = PG_ON_SSD;
         } else {
-            usleep(1000);
+            shard_backoff_wait_us(sh, 1000u);
         }
         (void)uffd_wake_page(sh, lp);
         return;
@@ -3937,7 +4217,7 @@ static void handle_wp_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid) {
         int was_ev = (m->state == PG_EVICTING_DIRTY || m->state == PG_CLEANING);
         int rc = uffd_wp_page(sh, lp, 0);
         for (int t = 0; rc != 0 && rc != -ENOENT && t < 3; t++) {
-            sh->stats.io_errors++; usleep(100); rc = uffd_wp_page(sh, lp, 0);
+            sh->stats.io_errors++; shard_backoff_wait_us(sh, 100u); rc = uffd_wp_page(sh, lp, 0);
         }
         if (rc == 0) {
             if (m->flags & FL_WP_PROBE) wp_probe_update(sh, tid, 1);
@@ -3945,7 +4225,7 @@ static void handle_wp_copy(tier_shard_t *sh, uint64_t lp, uint32_t tid) {
             if (m->state != PG_RESIDENT_DIRTY) { q_remove(sh, lp); m->state = PG_RESIDENT_DIRTY; q_push(sh, Q_DIRTY, lp); }
             if (was_ev) sh->stats.evictions_cancelled++;
         } else if (rc == -ENOENT) { (void)uffd_wake_page(sh, lp); }
-        else { sh->stats.io_errors++; m->flags |= FL_WP_STUCK; usleep(1000); (void)uffd_wake_page(sh, lp); }
+        else { sh->stats.io_errors++; m->flags |= FL_WP_STUCK; shard_backoff_wait_us(sh, 1000u); (void)uffd_wake_page(sh, lp); }
         return;
     }
     /* M3: Non-resident state received WP fault (ghost page) -> unmap before waking writer! */
@@ -4117,7 +4397,11 @@ static void *manager_loop_copy(void *arg) {
         int rc = poll(pfds, 3, 50);
         if (rc < 0) {
             if (errno == EINTR) continue;
-            if (errno == ENOMEM || errno == EAGAIN) { usleep(1000); continue; }
+            if (errno == ENOMEM || errno == EAGAIN) {
+                int wrc = io_engine_wait_cqes_timeout(sh->io, 1u, 1000u);
+                if (wrc < 0 && wrc != -ETIME && wrc != -EINTR) sched_yield();
+                continue;
+            }
             pthread_mutex_lock(&sh->ctrl_mu);
             sh->mgr_dead = 1; sh->cmd_rc = -errno; sh->cmd_done = 1;
             pthread_cond_broadcast(&sh->ctrl_cv);
@@ -4346,6 +4630,7 @@ static int shard_create(const tier_arena_config_t *cfg,
         err = -errno;
         goto fail;
     }
+    sh->pagemap_scan_ok = probe_pagemap_scan_support(sh->pagemap_fd, sh->arena_base);
     uint32_t qd = cfg->io_queue_depth < 64u ? 64u : cfg->io_queue_depth;
     if (parent->num_shards > 1u && qd > 64u) qd = qd / 2u < 64u ? 64u : qd / 2u;
     if (qd > POOL_BM_MAX / 2u) qd = POOL_BM_MAX / 2u;

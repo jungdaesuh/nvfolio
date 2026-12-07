@@ -69,6 +69,7 @@ typedef struct {
     nvfoliod_pf_tid_slot_t tids[NVFOLIOD_PF_TID_SETS][NVFOLIOD_PF_TID_WAYS];
     uint32_t seq;         /* Monotonic global event counter (diagnostics) */
     uint32_t sweep_cursor;
+    uint32_t live_count;  /* Exact count of valid slots in tab[][] for O(1) idle early-out */
 } nvfoliod_pf_tracker_t;
 
 typedef struct {
@@ -134,6 +135,20 @@ void nvfoliod_vma_table_free(nvfoliod_vma_table_t *tbl);
 
 /* Return 1 iff [addr, addr + len) lies strictly inside a single eligible VMA. */
 int nvfoliod_vma_allows_range(const nvfoliod_vma_table_t *tbl, uint64_t addr, size_t len);
+
+/* Runtime-probe whether the running kernel supports PROCMAP_QUERY on an open
+ * /proc/<pid>/maps FD. Returns 1 if supported, 0 if unsupported, or -errno (e.g. -ESRCH). */
+int nvfoliod_procmap_query_probe(int maps_fd);
+
+/* Query /proc/<pid>/maps via Linux 6.11+ PROCMAP_QUERY for the VMA covering [addr, addr + len).
+ * Validates private rw-p anonymous base-page VMA (not exec, not shared, dev 0:0, inode 0,
+ * eligible anon name). Returns 1 (+ *out_vma) if eligible, 0 if unmapped/ineligible,
+ * -ESRCH if target exited, or -ENOTTY/-EINVAL/-EOPNOTSUPP/-ENOSYS if unsupported.
+ * Strictly for prefetch hot path after BPF vm_flags filtering; NEVER use for cold demotion. */
+int nvfoliod_procmap_query_vma(int maps_fd,
+                               uint64_t addr,
+                               size_t len,
+                               nvfoliod_vma_t *out_vma);
 
 /* Sort, filter against eligible VMAs, and coalesce folio addresses into <= max_iovs
  * contiguous extents (capped at max_iov_bytes each). Returns iovec count written. */

@@ -2,13 +2,14 @@
 
 #include <errno.h>
 #include <stdalign.h>
+#include <stdatomic.h>
 #include <string.h>
 
-#if defined(__AVX512F__) && defined(__VAES__) && defined(__AES__)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#define VAES_USE_AVX512 1
+#define VAES_HAVE_X86_DISPATCH 1
 #else
-#define VAES_USE_AVX512 0
+#define VAES_HAVE_X86_DISPATCH 0
 #endif
 
 /* Built-in non-zero default 128-bit key when caller passes key == NULL. */
@@ -213,7 +214,8 @@ static inline vaes_digest128_t aesenc128_scalar(vaes_digest128_t state, vaes_dig
     return r;
 }
 
-static inline void vaes_expand_key_scalar(const vaes_digest128_t *key, vaes_key_sched_t *ks) {
+/* Single shared key-schedule expansion used across AVX-512 VAES, AES-NI, and scalar backends. */
+static void vaes_expand_key(const vaes_digest128_t *key, vaes_key_sched_t *ks) {
     vaes_digest128_t k = key ? *key : VAES_DEFAULT_KEY;
     ks->rk0 = aesenc128_scalar(k,       VAES_CK[0]);
     ks->rk1 = aesenc128_scalar(ks->rk0, VAES_CK[1]);
@@ -222,12 +224,18 @@ static inline void vaes_expand_key_scalar(const vaes_digest128_t *key, vaes_key_
     ks->fk2 = aesenc128_scalar(ks->fk1, VAES_CK[4]);
 }
 
-static void vaes_hash_4k_scalar_sched(const void *page4k,
-                                      const vaes_key_sched_t *ks,
-                                      vaes_digest128_t *out) {
-    const uint8_t *p = (const uint8_t *)page4k;
+typedef uint64_t (*vaes_folio_fn)(const uint8_t *base,
+                                  size_t n_subpages,
+                                  const vaes_key_sched_t *ks,
+                                  const vaes_digest128_t *baseline,
+                                  vaes_digest128_t *out_digests);
 
-    vaes_digest128_t s[4][4];
+static uint64_t vaes_folio_scalar(const uint8_t *base,
+                                  size_t n_subpages,
+                                  const vaes_key_sched_t *ks,
+                                  const vaes_digest128_t *baseline,
+                                  vaes_digest128_t *out_digests) {
+    vaes_digest128_t s_init[4][4];
     vaes_digest128_t rk0_s[4][4];
     vaes_digest128_t rk1_s[4][4];
     for (int st = 0; st < 4; st++) {
@@ -237,208 +245,405 @@ static void vaes_hash_4k_scalar_sched(const void *page4k,
             vaes_digest128_t k1 = {VAES_STRIPE_K1[st][2 * ln], VAES_STRIPE_K1[st][2 * ln + 1]};
             rk0_s[st][ln] = d128_xor(ks->rk0, k0);
             rk1_s[st][ln] = d128_xor(ks->rk1, k1);
-            s[st][ln] = aesenc128_scalar(d128_xor(iv, ks->rk0), ks->rk1);
+            s_init[st][ln] = aesenc128_scalar(d128_xor(iv, ks->rk0), ks->rk1);
         }
     }
 
-    vaes_digest128_t ctr[4];
-    for (int ln = 0; ln < 4; ln++) {
-        ctr[ln].lo = VAES_CTR_INIT[2 * ln];
-        ctr[ln].hi = VAES_CTR_INIT[2 * ln + 1];
-    }
+    const vaes_digest128_t fs0 = d128_xor(VAES_FOLD_S[0], ks->fk0);
+    const vaes_digest128_t fs1 = d128_xor(VAES_FOLD_S[1], ks->fk1);
+    const vaes_digest128_t fs2 = d128_xor(VAES_FOLD_S[2], ks->fk2);
 
-    for (size_t off = 0; off < VAES_SUBPAGE_BYTES; off += 256u) {
-        for (int st = 0; st < 4; st++) {
-            const uint8_t *sp = p + off + (size_t)st * 64u;
+    uint64_t mask = 0;
+    for (size_t sub = 0; sub < n_subpages; sub++) {
+        const uint8_t *p = base + sub * VAES_SUBPAGE_BYTES;
+        vaes_digest128_t s[4][4];
+        memcpy(s, s_init, sizeof(s));
+
+        vaes_digest128_t ctr[4];
+        for (int ln = 0; ln < 4; ln++) {
+            ctr[ln].lo = VAES_CTR_INIT[2 * ln];
+            ctr[ln].hi = VAES_CTR_INIT[2 * ln + 1];
+        }
+
+        for (size_t off = 0; off < VAES_SUBPAGE_BYTES; off += 256u) {
+            for (int st = 0; st < 4; st++) {
+                const uint8_t *sp = p + off + (size_t)st * 64u;
+                for (int ln = 0; ln < 4; ln++) {
+                    vaes_digest128_t m;
+                    memcpy(&m.lo, sp + (size_t)ln * 16u, 8);
+                    memcpy(&m.hi, sp + (size_t)ln * 16u + 8u, 8);
+
+                    /* Keyed 2-round Davies-Meyer AES-ENC:
+                     * t = AESENC(M ^ ctr, s ^ rk0_s)
+                     * s = AESENC(t, M ^ rk1_s) ^ s */
+                    vaes_digest128_t t = aesenc128_scalar(d128_xor(m, ctr[ln]),
+                                                          d128_xor(s[st][ln], rk0_s[st][ln]));
+                    vaes_digest128_t u = aesenc128_scalar(t, d128_xor(m, rk1_s[st][ln]));
+                    s[st][ln] = d128_xor(u, s[st][ln]);
+                }
+            }
             for (int ln = 0; ln < 4; ln++) {
-                vaes_digest128_t m;
-                memcpy(&m.lo, sp + (size_t)ln * 16u, 8);
-                memcpy(&m.hi, sp + (size_t)ln * 16u + 8u, 8);
-
-                /* Keyed 2-round Davies-Meyer AES-ENC:
-                 * t = AESENC(M ^ ctr, s ^ rk0_s)
-                 * s = AESENC(t, M ^ rk1_s) ^ s */
-                vaes_digest128_t t = aesenc128_scalar(d128_xor(m, ctr[ln]),
-                                                      d128_xor(s[st][ln], rk0_s[st][ln]));
-                vaes_digest128_t u = aesenc128_scalar(t, d128_xor(m, rk1_s[st][ln]));
-                s[st][ln] = d128_xor(u, s[st][ln]);
+                ctr[ln].lo += VAES_CTR_STEP;
+                ctr[ln].hi += VAES_CTR_STEP;
             }
         }
+
+        /* Asymmetric fold across 4 stripes per 128-bit lane. */
+        vaes_digest128_t lane[4];
         for (int ln = 0; ln < 4; ln++) {
-            ctr[ln].lo += VAES_CTR_STEP;
-            ctr[ln].hi += VAES_CTR_STEP;
+            vaes_digest128_t m01 = aesenc128_scalar(aesenc128_scalar(s[0][ln], fs0), s[1][ln]);
+            vaes_digest128_t m23 = aesenc128_scalar(aesenc128_scalar(s[2][ln], fs1), s[3][ln]);
+            lane[ln] = aesenc128_scalar(aesenc128_scalar(m01, fs2), m23);
+        }
+
+        /* Asymmetric fold across 4x128-bit lanes + 4 keyed finalization rounds. */
+        vaes_digest128_t a = aesenc128_scalar(aesenc128_scalar(lane[0], ks->fk0), lane[1]);
+        vaes_digest128_t b = aesenc128_scalar(aesenc128_scalar(lane[2], ks->fk1), lane[3]);
+        vaes_digest128_t h = aesenc128_scalar(aesenc128_scalar(a, b), ks->fk2);
+        h = aesenc128_scalar(h, ks->fk0);
+        h = aesenc128_scalar(h, ks->fk1);
+        h = aesenc128_scalar(h, ks->fk2);
+
+        if (baseline && (h.lo != baseline[sub].lo || h.hi != baseline[sub].hi)) {
+            mask |= (1ULL << sub);
+        }
+        if (out_digests) {
+            out_digests[sub] = h;
         }
     }
+    return mask;
+}
 
-    /* Asymmetric fold across 4 stripes per 128-bit lane. */
-    vaes_digest128_t fs0 = d128_xor(VAES_FOLD_S[0], ks->fk0);
-    vaes_digest128_t fs1 = d128_xor(VAES_FOLD_S[1], ks->fk1);
-    vaes_digest128_t fs2 = d128_xor(VAES_FOLD_S[2], ks->fk2);
+#if VAES_HAVE_X86_DISPATCH
+#define VAES_LOAD_D128(d) _mm_set_epi64x((long long)(d).hi, (long long)(d).lo)
+#define VAES_STORE_D128(v, out_d)                                 \
+    do {                                                          \
+        uint64_t vaes_tmp_[2];                                    \
+        _mm_storeu_si128((__m128i *)vaes_tmp_, (v));              \
+        (out_d).lo = vaes_tmp_[0];                                \
+        (out_d).hi = vaes_tmp_[1];                                \
+    } while (0)
 
-    vaes_digest128_t lane[4];
-    for (int ln = 0; ln < 4; ln++) {
-        vaes_digest128_t m01 = aesenc128_scalar(aesenc128_scalar(s[0][ln], fs0), s[1][ln]);
-        vaes_digest128_t m23 = aesenc128_scalar(aesenc128_scalar(s[2][ln], fs1), s[3][ln]);
-        lane[ln] = aesenc128_scalar(aesenc128_scalar(m01, fs2), m23);
+__attribute__((target("sse2,aes")))
+static uint64_t vaes_folio_aesni(const uint8_t *base,
+                                 size_t n_subpages,
+                                 const vaes_key_sched_t *ks,
+                                 const vaes_digest128_t *baseline,
+                                 vaes_digest128_t *out_digests) {
+    const __m128i rk0_v = VAES_LOAD_D128(ks->rk0);
+    const __m128i rk1_v = VAES_LOAD_D128(ks->rk1);
+    const __m128i fk0   = VAES_LOAD_D128(ks->fk0);
+    const __m128i fk1   = VAES_LOAD_D128(ks->fk1);
+    const __m128i fk2   = VAES_LOAD_D128(ks->fk2);
+
+    const __m128i fs0   = _mm_xor_si128(VAES_LOAD_D128(VAES_FOLD_S[0]), fk0);
+    const __m128i fs1   = _mm_xor_si128(VAES_LOAD_D128(VAES_FOLD_S[1]), fk1);
+    const __m128i fs2   = _mm_xor_si128(VAES_LOAD_D128(VAES_FOLD_S[2]), fk2);
+    const __m128i step  = _mm_set1_epi64x((long long)VAES_CTR_STEP);
+
+    uint64_t mask = 0;
+    for (size_t sub = 0; sub < n_subpages; sub++) {
+        const uint8_t *p = base + sub * VAES_SUBPAGE_BYTES;
+        __m128i lane[4];
+
+        for (int ln = 0; ln < 4; ln++) {
+            const size_t idx = (size_t)ln * 2u;
+            const __m128i rk0_s0 = _mm_xor_si128(rk0_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K0[0][idx]));
+            const __m128i rk0_s1 = _mm_xor_si128(rk0_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K0[1][idx]));
+            const __m128i rk0_s2 = _mm_xor_si128(rk0_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K0[2][idx]));
+            const __m128i rk0_s3 = _mm_xor_si128(rk0_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K0[3][idx]));
+
+            const __m128i rk1_s0 = _mm_xor_si128(rk1_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K1[0][idx]));
+            const __m128i rk1_s1 = _mm_xor_si128(rk1_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K1[1][idx]));
+            const __m128i rk1_s2 = _mm_xor_si128(rk1_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K1[2][idx]));
+            const __m128i rk1_s3 = _mm_xor_si128(rk1_v, _mm_loadu_si128((const __m128i *)&VAES_STRIPE_K1[3][idx]));
+
+            __m128i s0 = _mm_aesenc_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i *)&VAES_IV[0][idx]), rk0_v), rk1_v);
+            __m128i s1 = _mm_aesenc_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i *)&VAES_IV[1][idx]), rk0_v), rk1_v);
+            __m128i s2 = _mm_aesenc_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i *)&VAES_IV[2][idx]), rk0_v), rk1_v);
+            __m128i s3 = _mm_aesenc_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i *)&VAES_IV[3][idx]), rk0_v), rk1_v);
+
+            __m128i ctr = _mm_loadu_si128((const __m128i *)&VAES_CTR_INIT[idx]);
+            const uint8_t *lp = p + (size_t)ln * 16u;
+
+            for (size_t off = 0; off < VAES_SUBPAGE_BYTES; off += 256u) {
+                __m128i m0 = _mm_loadu_si128((const __m128i *)(lp + off));
+                __m128i m1 = _mm_loadu_si128((const __m128i *)(lp + off + 64u));
+                __m128i m2 = _mm_loadu_si128((const __m128i *)(lp + off + 128u));
+                __m128i m3 = _mm_loadu_si128((const __m128i *)(lp + off + 192u));
+
+                __m128i t0 = _mm_aesenc_si128(_mm_xor_si128(m0, ctr), _mm_xor_si128(s0, rk0_s0));
+                __m128i t1 = _mm_aesenc_si128(_mm_xor_si128(m1, ctr), _mm_xor_si128(s1, rk0_s1));
+                __m128i t2 = _mm_aesenc_si128(_mm_xor_si128(m2, ctr), _mm_xor_si128(s2, rk0_s2));
+                __m128i t3 = _mm_aesenc_si128(_mm_xor_si128(m3, ctr), _mm_xor_si128(s3, rk0_s3));
+
+                s0 = _mm_xor_si128(_mm_aesenc_si128(t0, _mm_xor_si128(m0, rk1_s0)), s0);
+                s1 = _mm_xor_si128(_mm_aesenc_si128(t1, _mm_xor_si128(m1, rk1_s1)), s1);
+                s2 = _mm_xor_si128(_mm_aesenc_si128(t2, _mm_xor_si128(m2, rk1_s2)), s2);
+                s3 = _mm_xor_si128(_mm_aesenc_si128(t3, _mm_xor_si128(m3, rk1_s3)), s3);
+
+                ctr = _mm_add_epi64(ctr, step);
+            }
+
+            __m128i m01 = _mm_aesenc_si128(_mm_aesenc_si128(s0, fs0), s1);
+            __m128i m23 = _mm_aesenc_si128(_mm_aesenc_si128(s2, fs1), s3);
+            lane[ln]    = _mm_aesenc_si128(_mm_aesenc_si128(m01, fs2), m23);
+        }
+
+        __m128i a = _mm_aesenc_si128(_mm_aesenc_si128(lane[0], fk0), lane[1]);
+        __m128i b = _mm_aesenc_si128(_mm_aesenc_si128(lane[2], fk1), lane[3]);
+        __m128i h = _mm_aesenc_si128(_mm_aesenc_si128(a, b), fk2);
+        h = _mm_aesenc_si128(h, fk0);
+        h = _mm_aesenc_si128(h, fk1);
+        h = _mm_aesenc_si128(h, fk2);
+
+        vaes_digest128_t cur;
+        VAES_STORE_D128(h, cur);
+        if (baseline && (cur.lo != baseline[sub].lo || cur.hi != baseline[sub].hi)) {
+            mask |= (1ULL << sub);
+        }
+        if (out_digests) {
+            out_digests[sub] = cur;
+        }
     }
-
-    /* Asymmetric fold across 4x128-bit lanes + 4 keyed finalization rounds. */
-    vaes_digest128_t a = aesenc128_scalar(aesenc128_scalar(lane[0], ks->fk0), lane[1]);
-    vaes_digest128_t b = aesenc128_scalar(aesenc128_scalar(lane[2], ks->fk1), lane[3]);
-    vaes_digest128_t h = aesenc128_scalar(aesenc128_scalar(a, b), ks->fk2);
-    h = aesenc128_scalar(h, ks->fk0);
-    h = aesenc128_scalar(h, ks->fk1);
-    h = aesenc128_scalar(h, ks->fk2);
-
-    *out = h;
+    return mask;
 }
 
-#if VAES_USE_AVX512
-static inline int vaes_hw_supported(void) {
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx512f") &&
-           __builtin_cpu_supports("vaes") &&
-           __builtin_cpu_supports("aes");
-#else
-    return 1;
-#endif
-}
-
-static inline __m128i d128_to_m128i(vaes_digest128_t d) {
-    return _mm_set_epi64x((long long)d.hi, (long long)d.lo);
-}
-
-static inline vaes_digest128_t m128i_to_d128(__m128i v) {
-    uint64_t tmp[2];
-    _mm_storeu_si128((__m128i *)tmp, v);
-    vaes_digest128_t d = {tmp[0], tmp[1]};
-    return d;
-}
-
-static inline void vaes_expand_key_avx512(const vaes_digest128_t *key, vaes_key_sched_t *ks) {
-    vaes_digest128_t k = key ? *key : VAES_DEFAULT_KEY;
-    __m128i v = d128_to_m128i(k);
-    __m128i rk0 = _mm_aesenc_si128(v,   d128_to_m128i(VAES_CK[0]));
-    __m128i rk1 = _mm_aesenc_si128(rk0, d128_to_m128i(VAES_CK[1]));
-    __m128i fk0 = _mm_aesenc_si128(rk1, d128_to_m128i(VAES_CK[2]));
-    __m128i fk1 = _mm_aesenc_si128(fk0, d128_to_m128i(VAES_CK[3]));
-    __m128i fk2 = _mm_aesenc_si128(fk1, d128_to_m128i(VAES_CK[4]));
-    ks->rk0 = m128i_to_d128(rk0);
-    ks->rk1 = m128i_to_d128(rk1);
-    ks->fk0 = m128i_to_d128(fk0);
-    ks->fk1 = m128i_to_d128(fk1);
-    ks->fk2 = m128i_to_d128(fk2);
-}
-
-static void vaes_hash_4k_avx512_sched(const void *page4k,
-                                      const vaes_key_sched_t *ks,
-                                      vaes_digest128_t *out) {
-    const uint8_t *p = (const uint8_t *)page4k;
-
-    const __m128i rk0_128 = d128_to_m128i(ks->rk0);
-    const __m128i rk1_128 = d128_to_m128i(ks->rk1);
+__attribute__((target("avx512f,vaes,aes")))
+static uint64_t vaes_folio_avx512(const uint8_t *base,
+                                  size_t n_subpages,
+                                  const vaes_key_sched_t *ks,
+                                  const vaes_digest128_t *baseline,
+                                  vaes_digest128_t *out_digests) {
+    const __m128i rk0_128 = VAES_LOAD_D128(ks->rk0);
+    const __m128i rk1_128 = VAES_LOAD_D128(ks->rk1);
     const __m512i rk0_v = _mm512_broadcast_i32x4(rk0_128);
     const __m512i rk1_v = _mm512_broadcast_i32x4(rk1_128);
 
-    const __m512i rk0_s0 = _mm512_xor_si512(rk0_v, _mm512_load_si512((const void *)VAES_STRIPE_K0[0]));
-    const __m512i rk0_s1 = _mm512_xor_si512(rk0_v, _mm512_load_si512((const void *)VAES_STRIPE_K0[1]));
-    const __m512i rk0_s2 = _mm512_xor_si512(rk0_v, _mm512_load_si512((const void *)VAES_STRIPE_K0[2]));
-    const __m512i rk0_s3 = _mm512_xor_si512(rk0_v, _mm512_load_si512((const void *)VAES_STRIPE_K0[3]));
+    const __m512i rk0_s0 = _mm512_xor_si512(rk0_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K0[0]));
+    const __m512i rk0_s1 = _mm512_xor_si512(rk0_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K0[1]));
+    const __m512i rk0_s2 = _mm512_xor_si512(rk0_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K0[2]));
+    const __m512i rk0_s3 = _mm512_xor_si512(rk0_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K0[3]));
 
-    const __m512i rk1_s0 = _mm512_xor_si512(rk1_v, _mm512_load_si512((const void *)VAES_STRIPE_K1[0]));
-    const __m512i rk1_s1 = _mm512_xor_si512(rk1_v, _mm512_load_si512((const void *)VAES_STRIPE_K1[1]));
-    const __m512i rk1_s2 = _mm512_xor_si512(rk1_v, _mm512_load_si512((const void *)VAES_STRIPE_K1[2]));
-    const __m512i rk1_s3 = _mm512_xor_si512(rk1_v, _mm512_load_si512((const void *)VAES_STRIPE_K1[3]));
+    const __m512i rk1_s0 = _mm512_xor_si512(rk1_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K1[0]));
+    const __m512i rk1_s1 = _mm512_xor_si512(rk1_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K1[1]));
+    const __m512i rk1_s2 = _mm512_xor_si512(rk1_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K1[2]));
+    const __m512i rk1_s3 = _mm512_xor_si512(rk1_v, _mm512_loadu_si512((const void *)VAES_STRIPE_K1[3]));
 
-    __m512i s0 = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_load_si512((const void *)VAES_IV[0]), rk0_v), rk1_v);
-    __m512i s1 = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_load_si512((const void *)VAES_IV[1]), rk0_v), rk1_v);
-    __m512i s2 = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_load_si512((const void *)VAES_IV[2]), rk0_v), rk1_v);
-    __m512i s3 = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_load_si512((const void *)VAES_IV[3]), rk0_v), rk1_v);
+    const __m512i s0_init = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_loadu_si512((const void *)VAES_IV[0]), rk0_v), rk1_v);
+    const __m512i s1_init = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_loadu_si512((const void *)VAES_IV[1]), rk0_v), rk1_v);
+    const __m512i s2_init = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_loadu_si512((const void *)VAES_IV[2]), rk0_v), rk1_v);
+    const __m512i s3_init = _mm512_aesenc_epi128(_mm512_xor_si512(_mm512_loadu_si512((const void *)VAES_IV[3]), rk0_v), rk1_v);
 
     const __m512i step = _mm512_set1_epi64((long long)VAES_CTR_STEP);
-    __m512i ctr = _mm512_load_si512((const void *)VAES_CTR_INIT);
+    const __m512i ctr_init = _mm512_loadu_si512((const void *)VAES_CTR_INIT);
 
-    for (size_t off = 0; off < VAES_SUBPAGE_BYTES; off += 256u) {
-        __m512i m0 = _mm512_loadu_si512((const void *)(p + off));
-        __m512i m1 = _mm512_loadu_si512((const void *)(p + off + 64u));
-        __m512i m2 = _mm512_loadu_si512((const void *)(p + off + 128u));
-        __m512i m3 = _mm512_loadu_si512((const void *)(p + off + 192u));
+    const __m128i fk0 = VAES_LOAD_D128(ks->fk0);
+    const __m128i fk1 = VAES_LOAD_D128(ks->fk1);
+    const __m128i fk2 = VAES_LOAD_D128(ks->fk2);
 
-        __m512i t0 = _mm512_aesenc_epi128(_mm512_xor_si512(m0, ctr), _mm512_xor_si512(s0, rk0_s0));
-        __m512i t1 = _mm512_aesenc_epi128(_mm512_xor_si512(m1, ctr), _mm512_xor_si512(s1, rk0_s1));
-        __m512i t2 = _mm512_aesenc_epi128(_mm512_xor_si512(m2, ctr), _mm512_xor_si512(s2, rk0_s2));
-        __m512i t3 = _mm512_aesenc_epi128(_mm512_xor_si512(m3, ctr), _mm512_xor_si512(s3, rk0_s3));
+    const __m512i fs0 = _mm512_broadcast_i32x4(_mm_xor_si128(VAES_LOAD_D128(VAES_FOLD_S[0]), fk0));
+    const __m512i fs1 = _mm512_broadcast_i32x4(_mm_xor_si128(VAES_LOAD_D128(VAES_FOLD_S[1]), fk1));
+    const __m512i fs2 = _mm512_broadcast_i32x4(_mm_xor_si128(VAES_LOAD_D128(VAES_FOLD_S[2]), fk2));
 
-        s0 = _mm512_xor_si512(_mm512_aesenc_epi128(t0, _mm512_xor_si512(m0, rk1_s0)), s0);
-        s1 = _mm512_xor_si512(_mm512_aesenc_epi128(t1, _mm512_xor_si512(m1, rk1_s1)), s1);
-        s2 = _mm512_xor_si512(_mm512_aesenc_epi128(t2, _mm512_xor_si512(m2, rk1_s2)), s2);
-        s3 = _mm512_xor_si512(_mm512_aesenc_epi128(t3, _mm512_xor_si512(m3, rk1_s3)), s3);
+    uint64_t mask = 0;
+    for (size_t sub = 0; sub < n_subpages; sub++) {
+        const uint8_t *p = base + sub * VAES_SUBPAGE_BYTES;
+        __m512i s0 = s0_init;
+        __m512i s1 = s1_init;
+        __m512i s2 = s2_init;
+        __m512i s3 = s3_init;
+        __m512i ctr = ctr_init;
 
-        ctr = _mm512_add_epi64(ctr, step);
+        for (size_t off = 0; off < VAES_SUBPAGE_BYTES; off += 256u) {
+            __m512i m0 = _mm512_loadu_si512((const void *)(p + off));
+            __m512i m1 = _mm512_loadu_si512((const void *)(p + off + 64u));
+            __m512i m2 = _mm512_loadu_si512((const void *)(p + off + 128u));
+            __m512i m3 = _mm512_loadu_si512((const void *)(p + off + 192u));
+
+            __m512i t0 = _mm512_aesenc_epi128(_mm512_xor_si512(m0, ctr), _mm512_xor_si512(s0, rk0_s0));
+            __m512i t1 = _mm512_aesenc_epi128(_mm512_xor_si512(m1, ctr), _mm512_xor_si512(s1, rk0_s1));
+            __m512i t2 = _mm512_aesenc_epi128(_mm512_xor_si512(m2, ctr), _mm512_xor_si512(s2, rk0_s2));
+            __m512i t3 = _mm512_aesenc_epi128(_mm512_xor_si512(m3, ctr), _mm512_xor_si512(s3, rk0_s3));
+
+            s0 = _mm512_xor_si512(_mm512_aesenc_epi128(t0, _mm512_xor_si512(m0, rk1_s0)), s0);
+            s1 = _mm512_xor_si512(_mm512_aesenc_epi128(t1, _mm512_xor_si512(m1, rk1_s1)), s1);
+            s2 = _mm512_xor_si512(_mm512_aesenc_epi128(t2, _mm512_xor_si512(m2, rk1_s2)), s2);
+            s3 = _mm512_xor_si512(_mm512_aesenc_epi128(t3, _mm512_xor_si512(m3, rk1_s3)), s3);
+
+            ctr = _mm512_add_epi64(ctr, step);
+        }
+
+        /* Asymmetric fold across 4 stripes (512-bit). */
+        __m512i m01 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(s0, fs0), s1);
+        __m512i m23 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(s2, fs1), s3);
+        __m512i m   = _mm512_aesenc_epi128(_mm512_aesenc_epi128(m01, fs2), m23);
+
+        /* Asymmetric fold across 4x128-bit lanes + 4 keyed finalization rounds. */
+        __m128i l0 = _mm512_extracti32x4_epi32(m, 0);
+        __m128i l1 = _mm512_extracti32x4_epi32(m, 1);
+        __m128i l2 = _mm512_extracti32x4_epi32(m, 2);
+        __m128i l3 = _mm512_extracti32x4_epi32(m, 3);
+
+        __m128i a = _mm_aesenc_si128(_mm_aesenc_si128(l0, fk0), l1);
+        __m128i b = _mm_aesenc_si128(_mm_aesenc_si128(l2, fk1), l3);
+        __m128i h = _mm_aesenc_si128(_mm_aesenc_si128(a, b), fk2);
+        h = _mm_aesenc_si128(h, fk0);
+        h = _mm_aesenc_si128(h, fk1);
+        h = _mm_aesenc_si128(h, fk2);
+
+        vaes_digest128_t cur;
+        VAES_STORE_D128(h, cur);
+        if (baseline && (cur.lo != baseline[sub].lo || cur.hi != baseline[sub].hi)) {
+            mask |= (1ULL << sub);
+        }
+        if (out_digests) {
+            out_digests[sub] = cur;
+        }
     }
+    return mask;
+}
+#endif /* VAES_HAVE_X86_DISPATCH */
 
-    /* Asymmetric fold across 4 stripes (512-bit). */
-    const __m128i fk0 = d128_to_m128i(ks->fk0);
-    const __m128i fk1 = d128_to_m128i(ks->fk1);
-    const __m128i fk2 = d128_to_m128i(ks->fk2);
+/* Thread-safe one-time runtime dispatch state (0 = uninit, 1 = initializing, 2 = ready). */
+static _Atomic int g_vaes_init_state = 0;
+static vaes_backend_t g_vaes_backend = VAES_BACKEND_SCALAR;
+static vaes_folio_fn g_vaes_folio_fn = vaes_folio_scalar;
+static int g_vaes_has_avx512 = 0;
+static int g_vaes_has_aesni = 0;
+static vaes_key_sched_t g_default_ks;
 
-    const __m512i fs0 = _mm512_broadcast_i32x4(_mm_xor_si128(d128_to_m128i(VAES_FOLD_S[0]), fk0));
-    const __m512i fs1 = _mm512_broadcast_i32x4(_mm_xor_si128(d128_to_m128i(VAES_FOLD_S[1]), fk1));
-    const __m512i fs2 = _mm512_broadcast_i32x4(_mm_xor_si128(d128_to_m128i(VAES_FOLD_S[2]), fk2));
+static void vaes_init_impl(void) {
+    vaes_expand_key(&VAES_DEFAULT_KEY, &g_default_ks);
+#if VAES_HAVE_X86_DISPATCH
+    __builtin_cpu_init();
+    g_vaes_has_avx512 = __builtin_cpu_supports("avx512f") &&
+                        __builtin_cpu_supports("vaes") &&
+                        __builtin_cpu_supports("aes");
+    g_vaes_has_aesni = __builtin_cpu_supports("aes");
+    if (g_vaes_has_avx512) {
+        g_vaes_backend = VAES_BACKEND_AVX512;
+        g_vaes_folio_fn = vaes_folio_avx512;
+    } else if (g_vaes_has_aesni) {
+        g_vaes_backend = VAES_BACKEND_AESNI;
+        g_vaes_folio_fn = vaes_folio_aesni;
+    } else {
+        g_vaes_backend = VAES_BACKEND_SCALAR;
+        g_vaes_folio_fn = vaes_folio_scalar;
+    }
+#else
+    g_vaes_has_avx512 = 0;
+    g_vaes_has_aesni = 0;
+    g_vaes_backend = VAES_BACKEND_SCALAR;
+    g_vaes_folio_fn = vaes_folio_scalar;
+#endif
+}
 
-    __m512i m01 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(s0, fs0), s1);
-    __m512i m23 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(s2, fs1), s3);
-    __m512i m   = _mm512_aesenc_epi128(_mm512_aesenc_epi128(m01, fs2), m23);
+static void vaes_ensure_init_slow(void) {
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_vaes_init_state, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        vaes_init_impl();
+        atomic_store_explicit(&g_vaes_init_state, 2, memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(&g_vaes_init_state, memory_order_acquire) != 2) {
+        /* Wait for winning initializer thread to publish dispatch state. */
+    }
+}
 
-    /* Asymmetric fold across 4x128-bit lanes + 4 keyed finalization rounds. */
-    __m128i l0 = _mm512_extracti32x4_epi32(m, 0);
-    __m128i l1 = _mm512_extracti32x4_epi32(m, 1);
-    __m128i l2 = _mm512_extracti32x4_epi32(m, 2);
-    __m128i l3 = _mm512_extracti32x4_epi32(m, 3);
+static inline void vaes_ensure_init(void) {
+    if (__builtin_expect(
+            atomic_load_explicit(&g_vaes_init_state, memory_order_acquire) != 2, 0)) {
+        vaes_ensure_init_slow();
+    }
+}
 
-    __m128i a = _mm_aesenc_si128(_mm_aesenc_si128(l0, fk0), l1);
-    __m128i b = _mm_aesenc_si128(_mm_aesenc_si128(l2, fk1), l3);
-    __m128i h = _mm_aesenc_si128(_mm_aesenc_si128(a, b), fk2);
-    h = _mm_aesenc_si128(h, fk0);
-    h = _mm_aesenc_si128(h, fk1);
-    h = _mm_aesenc_si128(h, fk2);
-
-    *out = m128i_to_d128(h);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor))
+static void vaes_ctor_init(void) {
+    vaes_ensure_init();
 }
 #endif
+
+static inline const vaes_key_sched_t *vaes_resolve_ks(const vaes_digest128_t *key,
+                                                      vaes_key_sched_t *local_ks) {
+    if (!key) return &g_default_ks;
+    vaes_expand_key(key, local_ks);
+    return local_ks;
+}
+
+int vaes_backend_supported(vaes_backend_t backend) {
+    vaes_ensure_init();
+    switch (backend) {
+    case VAES_BACKEND_AUTO:
+    case VAES_BACKEND_SCALAR:
+        return 1;
+    case VAES_BACKEND_AESNI:
+        return g_vaes_has_aesni;
+    case VAES_BACKEND_AVX512:
+        return g_vaes_has_avx512;
+    default:
+        return 0;
+    }
+}
+
+int vaes_hash_4k_with_backend(vaes_backend_t backend,
+                              const void *page4k,
+                              const vaes_digest128_t *key,
+                              vaes_digest128_t *out) {
+    if (!out) return -EINVAL;
+    vaes_ensure_init();
+
+    vaes_folio_fn fn = NULL;
+    switch (backend) {
+    case VAES_BACKEND_AUTO:
+        fn = g_vaes_folio_fn;
+        break;
+    case VAES_BACKEND_SCALAR:
+        fn = vaes_folio_scalar;
+        break;
+#if VAES_HAVE_X86_DISPATCH
+    case VAES_BACKEND_AESNI:
+        if (!g_vaes_has_aesni) return -ENOTSUP;
+        fn = vaes_folio_aesni;
+        break;
+    case VAES_BACKEND_AVX512:
+        if (!g_vaes_has_avx512) return -ENOTSUP;
+        fn = vaes_folio_avx512;
+        break;
+#else
+    case VAES_BACKEND_AESNI:
+    case VAES_BACKEND_AVX512:
+        return -ENOTSUP;
+#endif
+    default:
+        return -EINVAL;
+    }
+
+    if (!page4k) {
+        out->lo = 0;
+        out->hi = 0;
+        return 0;
+    }
+
+    vaes_key_sched_t local_ks;
+    const vaes_key_sched_t *ks = vaes_resolve_ks(key, &local_ks);
+    (void)fn((const uint8_t *)page4k, 1u, ks, NULL, out);
+    return 0;
+}
 
 void vaes_hash_4k_scalar_keyed(const void *page4k,
                                const vaes_digest128_t *key,
                                vaes_digest128_t *out) {
-    if (!out) return;
-    if (!page4k) {
-        out->lo = 0;
-        out->hi = 0;
-        return;
-    }
-    vaes_key_sched_t ks;
-    vaes_expand_key_scalar(key, &ks);
-    vaes_hash_4k_scalar_sched(page4k, &ks, out);
+    (void)vaes_hash_4k_with_backend(VAES_BACKEND_SCALAR, page4k, key, out);
 }
 
 void vaes_hash_4k_keyed(const void *page4k,
                         const vaes_digest128_t *key,
                         vaes_digest128_t *out) {
-    if (!out) return;
-    if (!page4k) {
-        out->lo = 0;
-        out->hi = 0;
-        return;
-    }
-#if VAES_USE_AVX512
-    if (vaes_hw_supported()) {
-        vaes_key_sched_t ks;
-        vaes_expand_key_avx512(key, &ks);
-        vaes_hash_4k_avx512_sched(page4k, &ks, out);
-        return;
-    }
-#endif
-    vaes_hash_4k_scalar_keyed(page4k, key, out);
+    (void)vaes_hash_4k_with_backend(VAES_BACKEND_AUTO, page4k, key, out);
 }
 
 void vaes_hash_4k(const void *page4k, vaes_digest128_t *out) {
@@ -456,21 +661,10 @@ int vaes_digest_folio_keyed(const void *folio,
     if (!folio || !out_digests || n_subpages == 0 || n_subpages > VAES_MAX_SUBPAGES) {
         return -EINVAL;
     }
-    const uint8_t *base = (const uint8_t *)folio;
-    vaes_key_sched_t ks;
-#if VAES_USE_AVX512
-    if (vaes_hw_supported()) {
-        vaes_expand_key_avx512(key, &ks);
-        for (size_t i = 0; i < n_subpages; i++) {
-            vaes_hash_4k_avx512_sched(base + i * VAES_SUBPAGE_BYTES, &ks, &out_digests[i]);
-        }
-        return 0;
-    }
-#endif
-    vaes_expand_key_scalar(key, &ks);
-    for (size_t i = 0; i < n_subpages; i++) {
-        vaes_hash_4k_scalar_sched(base + i * VAES_SUBPAGE_BYTES, &ks, &out_digests[i]);
-    }
+    vaes_ensure_init();
+    vaes_key_sched_t local_ks;
+    const vaes_key_sched_t *ks = vaes_resolve_ks(key, &local_ks);
+    (void)g_vaes_folio_fn((const uint8_t *)folio, n_subpages, ks, NULL, out_digests);
     return 0;
 }
 
@@ -490,41 +684,10 @@ int vaes_diff_folio_checked(const void *folio,
     if (!folio || !baseline || !out_mask || n_subpages == 0 || n_subpages > VAES_MAX_SUBPAGES) {
         return -EINVAL;
     }
-
-    const uint8_t *base = (const uint8_t *)folio;
-    uint64_t mask = 0;
-    vaes_key_sched_t ks;
-
-#if VAES_USE_AVX512
-    if (vaes_hw_supported()) {
-        vaes_expand_key_avx512(key, &ks);
-        for (size_t i = 0; i < n_subpages; i++) {
-            vaes_digest128_t cur;
-            vaes_hash_4k_avx512_sched(base + i * VAES_SUBPAGE_BYTES, &ks, &cur);
-            if (cur.lo != baseline[i].lo || cur.hi != baseline[i].hi) {
-                mask |= (1ULL << i);
-            }
-            if (out_new) {
-                out_new[i] = cur;
-            }
-        }
-        *out_mask = mask;
-        return 0;
-    }
-#endif
-
-    vaes_expand_key_scalar(key, &ks);
-    for (size_t i = 0; i < n_subpages; i++) {
-        vaes_digest128_t cur;
-        vaes_hash_4k_scalar_sched(base + i * VAES_SUBPAGE_BYTES, &ks, &cur);
-        if (cur.lo != baseline[i].lo || cur.hi != baseline[i].hi) {
-            mask |= (1ULL << i);
-        }
-        if (out_new) {
-            out_new[i] = cur;
-        }
-    }
-    *out_mask = mask;
+    vaes_ensure_init();
+    vaes_key_sched_t local_ks;
+    const vaes_key_sched_t *ks = vaes_resolve_ks(key, &local_ks);
+    *out_mask = g_vaes_folio_fn((const uint8_t *)folio, n_subpages, ks, baseline, out_new);
     return 0;
 }
 
@@ -540,10 +703,13 @@ uint64_t vaes_diff_folio(const void *folio,
 }
 
 const char *vaes_diff_backend_name(void) {
-#if VAES_USE_AVX512
-    if (vaes_hw_supported()) {
+    vaes_ensure_init();
+    switch (g_vaes_backend) {
+    case VAES_BACKEND_AVX512:
         return "avx512-vaes2";
+    case VAES_BACKEND_AESNI:
+        return "aesni-aes128";
+    default:
+        return "scalar-aes128";
     }
-#endif
-    return "scalar-aes128";
 }
