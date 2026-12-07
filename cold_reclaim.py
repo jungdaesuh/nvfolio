@@ -62,6 +62,8 @@ MIB, GIB, PAGE_SIZE, MIN_RECLAIM_BYTES = 1024**2, 1024**3, 4096, 16 * 1024**2
 MAX_CHUNK_MIB, MAX_SAMPLE_SEC = 64.0, 60.0
 DEFAULT_IDLE_CPU_PCT, DEFAULT_MIN_ANON_MIB, DEFAULT_KEEP_WARM_MIB = 0.5, 128.0, 96.0
 DEFAULT_MAX_RECLAIM_GIB, DEFAULT_MIN_SWAP_FREE_GIB, DEFAULT_CHUNK_MIB, DEFAULT_MAX_PSI_AVG10 = 2.5, 3.0, 64.0, 1.0
+DEFAULT_MAX_SCOPE_RECLAIM_PCT, DEFAULT_REFAULT_BOUNCE_PCT = 100.0, 25.0
+DEFAULT_BASE_BACKOFF_SEC, DEFAULT_MAX_BACKOFF_SEC = 600.0, 21600.0
 _MAX_PERSISTENT_SCOPE_FDS = 256
 
 
@@ -79,7 +81,8 @@ MemSnapshot = dataclasses.make_dataclass("MemSnapshot", [
 ScopeInfo = dataclasses.make_dataclass("ScopeInfo", [
     ("name", str), ("path", Path), ("mem_current_bytes", int), ("anon_bytes", int),
     ("swap_current_bytes", int), ("cpu_pct", float), ("comms", tuple[str, ...]), ("is_self", bool),
-    ("psi_some_avg10", float, 0.0), ("cpu_usage_usec", int | None, None), ("cpu_sample_mono", float | None, None)], frozen=True)
+    ("psi_some_avg10", float, 0.0), ("cpu_usage_usec", int | None, None), ("cpu_sample_mono", float | None, None),
+    ("refault_anon_pages", int, 0), ("zswpin_pages", int, 0)], frozen=True)
 ReclaimPlanItem = dataclasses.make_dataclass("ReclaimPlanItem", [("scope", ScopeInfo), ("request_bytes", int)], frozen=True)
 ReclaimResult = dataclasses.make_dataclass("ReclaimResult", [
     ("scope_name", str), ("requested_bytes", int), ("mem_before_bytes", int), ("mem_after_bytes", int),
@@ -122,7 +125,7 @@ def _validate_scope(sc: ScopeInfo) -> None:
     """Validate all ScopeInfo fields (reject bool, wrong type, NaN, negative, and non-sentinel Inf)."""
     if not isinstance(sc.is_self, bool):
         raise ValueError(f"scope.is_self must be bool, got {sc.is_self!r}")
-    for k in ("mem_current_bytes", "anon_bytes", "swap_current_bytes"):
+    for k in ("mem_current_bytes", "anon_bytes", "swap_current_bytes", "refault_anon_pages", "zswpin_pages"):
         v = getattr(sc, k)
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise ValueError(f"scope.{k} must be non-negative int, got {v!r}")
@@ -349,19 +352,28 @@ def _read_scope_comms(
     return tuple(sorted(comms))
 
 
+def _read_scope_refault_pages(stat_txt: str) -> tuple[int, int]:
+    """Extract (workingset_refault_anon, zswpin) 4 KiB page counters from cgroup v2 memory.stat."""
+    refault = _kv_int(stat_txt, "workingset_refault_anon")
+    zswpin = _kv_int(stat_txt, "zswpin")
+    return (0 if refault is None else refault), (0 if zswpin is None else zswpin)
+
+
 def _probe_scope_at(
     dfd: int, proc_root: Path, *, want_anon: bool = False, allow_no_psi: bool = False,
     proc_fd_getter: Callable[[], int] | None = None,
-) -> tuple[int, int, int, float, tuple[str, ...], int | None]:
+) -> tuple[int, int, int, float, tuple[str, ...], int | None, int, int]:
     mem = _nonneg_int((_read_nofollow(dfd, "memory.current") or "").strip(), "memory.current")
-    anon_v = _kv_int(_read_nofollow(dfd, "memory.stat") or "", "anon") if want_anon else 0
+    stat_txt = (_read_nofollow(dfd, "memory.stat") or "") if want_anon else ""
+    anon_v = _kv_int(stat_txt, "anon") if want_anon else 0
     anon = 0 if anon_v is None else anon_v
+    refault_p, zswpin_p = _read_scope_refault_pages(stat_txt) if want_anon else (0, 0)
     swap = _nonneg_int((_read_nofollow(dfd, "memory.swap.current") or "").strip(), "memory.swap.current")
     psi_txt, cpu_txt = _read_nofollow(dfd, "memory.pressure", optional=True), _read_nofollow(dfd, "cpu.stat", optional=True)
     psi = parse_psi_some_avg10(psi_txt, default=math.inf) if psi_txt is not None else _missing_psi_value("memory.pressure", allow_no_psi)
     cpu_usec = _kv_int(cpu_txt, "usage_usec") if cpu_txt is not None else None
     comms = _read_scope_comms(dfd, proc_root, proc_fd_getter)
-    return mem, anon, swap, psi, comms, cpu_usec
+    return mem, anon, swap, psi, comms, cpu_usec, refault_p, zswpin_p
 
 
 def discover_tmux_scopes(
@@ -459,7 +471,7 @@ def discover_tmux_scopes(
                     try:
                         if sfd is None:
                             sfd = _open_child_dir_fd(afd, name, scope_path)
-                        mem, anon, swap, psi, comms, cpu_a = _probe_scope_at(
+                        mem, anon, swap, psi, comms, cpu_a, refault_p, zswpin_p = _probe_scope_at(
                             sfd, proc_root, want_anon=True, allow_no_psi=allow_no_psi,
                             proc_fd_getter=_get_proc_fd,
                         )
@@ -468,7 +480,7 @@ def discover_tmux_scopes(
                         else:
                             elapsed_u = max((t1 - u0_mono) * 1_000_000.0, 1.0)
                             cpu_pct = max(0.0, (cpu_a - before_u) / elapsed_u * 100.0)
-                            sampled.append(ScopeInfo(name, scope_path, mem, anon, swap, cpu_pct, comms, name in self_parts, psi, cpu_a, t1))
+                            sampled.append(ScopeInfo(name, scope_path, mem, anon, swap, cpu_pct, comms, name in self_parts, psi, cpu_a, t1, refault_p, zswpin_p))
                     except (FileNotFoundError, ProcessLookupError, ValueError):
                         probe_errors += 1
                     except OSError as exc:
@@ -503,16 +515,158 @@ def discover_tmux_scopes(
         raise DiscoveryError(exc.errno, f"cannot open cgroup slice {app_slice_dir}: {exc.strerror or exc}", str(app_slice_dir)) from exc
 
 
+def should_trigger_reclaim(
+    mem_snapshot: MemSnapshot,
+    *,
+    trigger_mem_avail_pct: float | None = None,
+    trigger_host_psi_avg10: float | None = None,
+) -> bool:
+    """Return True when reclaim is needed under optional MemAvailable% / host PSI triggers.
+
+    When both thresholds are None, preserves legacy always-evaluate behavior.
+    """
+    if trigger_mem_avail_pct is not None:
+        _check_float("trigger_mem_avail_pct", trigger_mem_avail_pct, max_val=100.0)
+    if trigger_host_psi_avg10 is not None:
+        _check_float("trigger_host_psi_avg10", trigger_host_psi_avg10, max_val=100.0)
+    if trigger_mem_avail_pct is None and trigger_host_psi_avg10 is None:
+        return True
+    mem_triggered = False
+    if trigger_mem_avail_pct is not None:
+        avail_pct = (mem_snapshot.mem_available_bytes * 100.0 / mem_snapshot.mem_total_bytes) if mem_snapshot.mem_total_bytes > 0 else 0.0
+        mem_triggered = avail_pct < trigger_mem_avail_pct
+    psi_triggered = (
+        trigger_host_psi_avg10 is not None
+        and _finite_nonneg(mem_snapshot.psi_some_avg10)
+        and mem_snapshot.psi_some_avg10 >= trigger_host_psi_avg10
+    )
+    return mem_triggered or psi_triggered
+
+
+def load_refault_state(state_path: Path) -> dict[str, dict[str, float | int]]:
+    """Load persisted per-scope refault/backoff JSON state (refusing symlinks; empty dict on ENOENT)."""
+    raw = _read_nofollow(state_path, optional=True)
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    scopes_obj = data.get("scopes", data)
+    if not isinstance(scopes_obj, dict):
+        return {}
+    cleaned: dict[str, dict[str, float | int]] = {}
+    for k, v in scopes_obj.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            entry: dict[str, float | int] = {}
+            for fld in ("reclaimed_bytes", "refault_anon_pages", "zswpin_pages", "backoff_runs"):
+                val = v.get(fld, 0)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    entry[fld] = val
+                else:
+                    entry[fld] = 0
+            for fld in ("ts", "backoff_until_ts"):
+                val = v.get(fld, 0.0)
+                if _finite_nonneg(val):
+                    entry[fld] = float(val)
+                else:
+                    entry[fld] = 0.0
+            cleaned[k] = entry
+    return cleaned
+
+
+def save_refault_state(state_path: Path, state: dict[str, dict[str, float | int]]) -> None:
+    """Atomically persist per-scope refault/backoff JSON state (symlink-safe temp+fsync+replace)."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"version": 1, "scopes": state}, indent=2, sort_keys=True, allow_nan=False).encode("utf-8")
+    with _dir_fd(state_path.parent) as dfd:
+        try:
+            st = os.lstat(state_path.name, dir_fd=dfd)
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, f"refusing symlink state file: {state_path}")
+        except FileNotFoundError:
+            pass
+        tmp_name = f".{state_path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+        fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        try:
+            view, written = memoryview(payload), 0
+            while written < len(payload):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(errno.EIO, "zero-byte write to state file")
+                written += n
+            os.fsync(fd)
+        except Exception:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dfd)
+            raise
+        os.close(fd)
+        os.replace(tmp_name, state_path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
+
+
+def evaluate_refault_backoff(
+    scopes: Sequence[ScopeInfo],
+    prev_state: dict[str, dict[str, float | int]],
+    *,
+    now_ts: float | None = None,
+    refault_bounce_pct: float = DEFAULT_REFAULT_BOUNCE_PCT,
+    base_backoff_sec: float = DEFAULT_BASE_BACKOFF_SEC,
+    max_backoff_sec: float = DEFAULT_MAX_BACKOFF_SEC,
+) -> tuple[frozenset[str], dict[str, dict[str, float | int]]]:
+    """Identify scopes currently in backoff or bouncing refaults >= refault_bounce_pct and update state."""
+    _check_float("refault_bounce_pct", refault_bounce_pct, max_val=100.0)
+    _check_float("base_backoff_sec", base_backoff_sec, allow_zero=False)
+    _check_float("max_backoff_sec", max_backoff_sec, allow_zero=False)
+    now = time.time() if now_ts is None else _check_float("now_ts", now_ts)
+    updated: dict[str, dict[str, float | int]] = {k: dict(v) for k, v in prev_state.items()}
+    skipped: set[str] = set()
+    for sc in scopes:
+        entry = updated.get(sc.name)
+        if not entry:
+            continue
+        if float(entry.get("backoff_until_ts", 0.0)) > now:
+            skipped.add(sc.name)
+            continue
+        rec_b = int(entry.get("reclaimed_bytes", 0))
+        if rec_b > 0:
+            d_refault = max(0, sc.refault_anon_pages - int(entry.get("refault_anon_pages", 0)))
+            d_zswpin = max(0, sc.zswpin_pages - int(entry.get("zswpin_pages", 0)))
+            # Use max rather than sum because zswap refaults can increment both counters.
+            bounced_b = max(d_refault, d_zswpin) * PAGE_SIZE
+            if bounced_b * 100.0 >= rec_b * refault_bounce_pct:
+                runs = min(int(entry.get("backoff_runs", 0)) + 1, 6)
+                cooldown = min(base_backoff_sec * (2.0 ** (runs - 1)), max_backoff_sec)
+                entry["backoff_runs"] = runs
+                entry["backoff_until_ts"] = now + cooldown
+                entry["reclaimed_bytes"] = 0
+                entry["refault_anon_pages"] = sc.refault_anon_pages
+                entry["zswpin_pages"] = sc.zswpin_pages
+                entry["ts"] = now
+                skipped.add(sc.name)
+            else:
+                entry["backoff_runs"] = 0
+                entry["backoff_until_ts"] = 0.0
+    return frozenset(skipped), updated
+
+
 def build_reclaim_plan(
     scopes: Sequence[ScopeInfo], mem_snapshot: MemSnapshot, *,
     idle_cpu_pct: float = DEFAULT_IDLE_CPU_PCT, min_anon_mib: float = DEFAULT_MIN_ANON_MIB,
     keep_warm_mib: float = DEFAULT_KEEP_WARM_MIB, max_reclaim_gib: float = DEFAULT_MAX_RECLAIM_GIB,
     min_swap_free_gib: float = DEFAULT_MIN_SWAP_FREE_GIB, max_psi_avg10: float = DEFAULT_MAX_PSI_AVG10,
     max_host_psi_avg10: float | None = None, protected_comms: Iterable[str] = DEFAULT_PROTECTED_COMMS,
+    trigger_mem_avail_pct: float | None = None, trigger_host_psi_avg10: float | None = None,
+    max_scope_reclaim_pct: float = DEFAULT_MAX_SCOPE_RECLAIM_PCT,
+    backoff_scopes: Iterable[str] = (),
 ) -> tuple[list[ReclaimPlanItem], int]:
-    """Compute a bounded, >=16 MiB-floored reclaim plan respecting swap, warm, host+cgroup PSI, and protection gates."""
+    """Compute a bounded, >=16 MiB-floored reclaim plan respecting need, refault backoff, swap, warm, PSI, and protection gates."""
     idle_cpu_pct, max_psi_avg10 = _check_float("idle_cpu_pct", idle_cpu_pct), _check_float("max_psi_avg10", max_psi_avg10, max_val=100.0)
     host_psi_cap = max_psi_avg10 if max_host_psi_avg10 is None else _check_float("max_host_psi_avg10", max_host_psi_avg10, max_val=100.0)
+    scope_pct = _check_float("max_scope_reclaim_pct", max_scope_reclaim_pct, allow_zero=False, max_val=100.0)
     min_anon_b, keep_warm_b = _scaled_bytes("min_anon_mib", min_anon_mib, MIB), _scaled_bytes("keep_warm_mib", keep_warm_mib, MIB)
     max_reclaim_b, min_swap_b = _scaled_bytes("max_reclaim_gib", max_reclaim_gib, GIB), _scaled_bytes("min_swap_free_gib", min_swap_free_gib, GIB)
     for k in ("mem_total_bytes", "mem_available_bytes", "swap_total_bytes", "swap_free_bytes"):
@@ -521,17 +675,24 @@ def build_reclaim_plan(
     _validate_psi_field(mem_snapshot.psi_some_avg10, "mem_snapshot.psi_some_avg10")
     for sc in scopes:
         _validate_scope(sc)
-    protected, swap_hr = frozenset(protected_comms), max(0, mem_snapshot.swap_free_bytes - min_swap_b)
+    protected, backed_off = frozenset(protected_comms), frozenset(backoff_scopes)
+    swap_hr = max(0, mem_snapshot.swap_free_bytes - min_swap_b)
+    if not should_trigger_reclaim(mem_snapshot, trigger_mem_avail_pct=trigger_mem_avail_pct, trigger_host_psi_avg10=trigger_host_psi_avg10):
+        return [], swap_hr
     if not _finite_nonneg(mem_snapshot.psi_some_avg10) or mem_snapshot.psi_some_avg10 >= host_psi_cap:
         return [], swap_hr
     remaining, plan = min(max_reclaim_b, swap_hr), []
-    for sc in sorted((s for s in scopes if not s.is_self and _finite_nonneg(s.cpu_pct) and s.cpu_pct <= idle_cpu_pct
+    for sc in sorted((s for s in scopes if not s.is_self and s.name not in backed_off
+                      and _finite_nonneg(s.cpu_pct) and s.cpu_pct <= idle_cpu_pct
                       and _finite_nonneg(s.psi_some_avg10) and s.psi_some_avg10 < max_psi_avg10
                       and not any(_is_protected(c, protected) for c in s.comms)
                       and s.anon_bytes >= min_anon_b and s.mem_current_bytes > keep_warm_b), key=lambda s: s.anon_bytes, reverse=True):
         if remaining < MIN_RECLAIM_BYTES:
             break
-        if (req := _align(min(_align(min(sc.anon_bytes, sc.mem_current_bytes) - keep_warm_b), remaining))) >= MIN_RECLAIM_BYTES:
+        raw_cap = _align(min(sc.anon_bytes, sc.mem_current_bytes) - keep_warm_b)
+        if scope_pct < 100.0:
+            raw_cap = min(raw_cap, _align(int(sc.anon_bytes * (scope_pct / 100.0))))
+        if (req := _align(min(raw_cap, remaining))) >= MIN_RECLAIM_BYTES:
             plan.append(ReclaimPlanItem(sc, req))
             remaining -= req
     return plan, swap_hr
@@ -570,7 +731,7 @@ def execute_reclaim_plan(
                 try:
                     snap = read_mem_snapshot(meminfo_path, psi_path, allow_no_psi=allow_no_psi)
                     with _dir_fd(sc.path) as sfd:
-                        mem_now, _, swap_now, live_psi, live_comms, cpu_now = _probe_scope_at(sfd, proc_root, allow_no_psi=allow_no_psi)
+                        mem_now, _, swap_now, live_psi, live_comms, cpu_now, _, _ = _probe_scope_at(sfd, proc_root, allow_no_psi=allow_no_psi)
                 except (OSError, ValueError) as exc:
                     status = f"error:{getattr(exc, 'errno', 'val')}"
                     break
@@ -641,6 +802,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         p.add_argument(flag, type=float, default=default, help=desc)
     p.add_argument("--max-host-psi-avg10", type=float, default=None, help="Max host PSI avg10%% (default: --max-psi-avg10).")
+    p.add_argument("--trigger-mem-avail-pct", type=float, default=None, help="Need gate: skip reclaim unless MemAvailable < PCT%% of MemTotal.")
+    p.add_argument("--trigger-host-psi-avg10", type=float, default=None, help="Need gate: also trigger reclaim when host PSI avg10 >= PCT%%.")
+    p.add_argument("--max-scope-reclaim-pct", type=float, default=DEFAULT_MAX_SCOPE_RECLAIM_PCT, help="Cap each scope request to PCT%% of its anon memory (default: 100).")
+    p.add_argument("--state-file", type=Path, default=None, help="JSON state file for per-scope refault backoff tracking.")
+    p.add_argument("--refault-bounce-pct", type=float, default=DEFAULT_REFAULT_BOUNCE_PCT, help="Refault+zswpin bounce threshold %% triggering exponential backoff (default: 25).")
+    p.add_argument("--base-backoff-sec", type=float, default=DEFAULT_BASE_BACKOFF_SEC, help="Initial backoff duration in seconds on refault bounce (default: 600).")
+    p.add_argument("--max-backoff-sec", type=float, default=DEFAULT_MAX_BACKOFF_SEC, help="Maximum backoff duration in seconds (default: 21600).")
     p.add_argument("--allow-no-psi", action="store_true", help="Allow missing memory.pressure (treated as 0.0 with warning).")
     p.add_argument("--protect", action="append", default=[], metavar="COMM", help="Additional process comm(s) to protect (repeatable or comma-separated; also reads NVFOLIO_PROTECT_COMMS).")
     p.add_argument("--lock-file", type=Path, default=None, help="Exclusive flock file path.")
@@ -671,6 +839,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         _check_float("max_psi_avg10", a.max_psi_avg10, max_val=100.0)
         if a.max_host_psi_avg10 is not None:
             _check_float("max_host_psi_avg10", a.max_host_psi_avg10, max_val=100.0)
+        if a.trigger_mem_avail_pct is not None:
+            _check_float("trigger_mem_avail_pct", a.trigger_mem_avail_pct, max_val=100.0)
+        if a.trigger_host_psi_avg10 is not None:
+            _check_float("trigger_host_psi_avg10", a.trigger_host_psi_avg10, max_val=100.0)
+        _check_float("max_scope_reclaim_pct", a.max_scope_reclaim_pct, allow_zero=False, max_val=100.0)
+        _check_float("refault_bounce_pct", a.refault_bounce_pct, max_val=100.0)
+        _check_float("base_backoff_sec", a.base_backoff_sec, allow_zero=False)
+        _check_float("max_backoff_sec", a.max_backoff_sec, allow_zero=False)
         _scaled_bytes("min_anon_mib", a.min_anon_mib, MIB)
         _scaled_bytes("keep_warm_mib", a.keep_warm_mib, MIB)
         _scaled_bytes("max_reclaim_gib", a.max_reclaim_gib, GIB)
@@ -686,12 +862,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         idle_cpu_pct=a.idle_cpu_pct, keep_warm_mib=a.keep_warm_mib, min_swap_free_gib=a.min_swap_free_gib,
         max_psi_avg10=a.max_psi_avg10, max_host_psi_avg10=a.max_host_psi_avg10, protected_comms=protected,
     )
+    skip_reason: str | None = None
+    backed_off: frozenset[str] = frozenset()
+    refault_state: dict[str, dict[str, float | int]] = {}
     try:
         before = read_mem_snapshot(allow_no_psi=a.allow_no_psi)
-        scopes = discover_tmux_scopes(
-            app_slice, sample_sec=a.sample_sec, self_scope_name=read_self_cgroup_path(),
-            allow_no_psi=a.allow_no_psi, keep_warm_mib=a.keep_warm_mib, protected_comms=protected,
-        )
+        if not should_trigger_reclaim(
+            before,
+            trigger_mem_avail_pct=a.trigger_mem_avail_pct,
+            trigger_host_psi_avg10=a.trigger_host_psi_avg10,
+        ):
+            scopes = []
+            skip_reason = "mem_available_above_trigger"
+        else:
+            scopes = discover_tmux_scopes(
+                app_slice, sample_sec=a.sample_sec, self_scope_name=read_self_cgroup_path(),
+                allow_no_psi=a.allow_no_psi, keep_warm_mib=a.keep_warm_mib, protected_comms=protected,
+            )
+            if a.state_file is not None:
+                prev_state = load_refault_state(a.state_file)
+                backed_off, refault_state = evaluate_refault_backoff(
+                    scopes, prev_state,
+                    refault_bounce_pct=a.refault_bounce_pct,
+                    base_backoff_sec=a.base_backoff_sec,
+                    max_backoff_sec=a.max_backoff_sec,
+                )
     except DiscoveryError as exc:
         return _emit_cli_error(exc)
     except (OSError, ValueError) as exc:
@@ -699,7 +894,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _emit_cli_error(exc)
         raise
     try:
-        plan, swap_hr = build_reclaim_plan(scopes, before, min_anon_mib=a.min_anon_mib, max_reclaim_gib=a.max_reclaim_gib, **shared)
+        plan, swap_hr = build_reclaim_plan(
+            scopes, before, min_anon_mib=a.min_anon_mib, max_reclaim_gib=a.max_reclaim_gib,
+            trigger_mem_avail_pct=a.trigger_mem_avail_pct, trigger_host_psi_avg10=a.trigger_host_psi_avg10,
+            max_scope_reclaim_pct=a.max_scope_reclaim_pct, backoff_scopes=backed_off, **shared,
+        )
     except ValueError as exc:
         if a.json:
             return _emit_cli_error(exc, scopes_scanned=len(scopes))
@@ -728,6 +927,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             if a.json or isinstance(exc, OSError):
                 return _emit_cli_error(exc, scopes_scanned=len(scopes), scopes_planned=len(plan))
             raise
+    if a.apply and a.state_file is not None and not locked and skip_reason is None:
+        now_post = time.time()
+        scope_map = {sc.name: sc for sc in scopes}
+        for res in results:
+            freed_b = max(0, res.mem_before_bytes - res.mem_after_bytes)
+            if freed_b > 0 and res.scope_name in scope_map:
+                sc = scope_map[res.scope_name]
+                ref_p, zsw_p = sc.refault_anon_pages, sc.zswpin_pages
+                with contextlib.suppress(OSError, ValueError):
+                    with _dir_fd(sc.path) as sfd:
+                        ref_p, zsw_p = _read_scope_refault_pages(_read_nofollow(sfd, "memory.stat") or "")
+                prev_runs = int(refault_state.get(res.scope_name, {}).get("backoff_runs", 0))
+                refault_state[res.scope_name] = {
+                    "ts": now_post,
+                    "reclaimed_bytes": freed_b,
+                    "refault_anon_pages": ref_p,
+                    "zswpin_pages": zsw_p,
+                    "backoff_runs": prev_runs,
+                    "backoff_until_ts": 0.0,
+                }
+        live_names = set(scope_map.keys())
+        refault_state = {
+            k: v for k, v in refault_state.items()
+            if k in live_names or float(v.get("backoff_until_ts", 0.0)) > now_post
+        }
+        try:
+            save_refault_state(a.state_file, refault_state)
+        except OSError as exc:
+            print(f"WARNING: failed to save refault state {a.state_file}: {exc}", file=sys.stderr)
     try:
         elapsed, after = time.monotonic() - t0, read_mem_snapshot(allow_no_psi=a.allow_no_psi)
     except (OSError, ValueError) as exc:
@@ -740,7 +968,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     swapped_mib = sum(r.swap_after_bytes - r.swap_before_bytes for r in results) / MIB
     hard_errs = [r for r in results if r.status.startswith("error:") or r.status.endswith("_probe_error")]
     payload = {
-        "mode": "apply" if a.apply else "dry_run", "locked": locked, "scopes_scanned": len(scopes), "scopes_planned": len(plan),
+        "mode": "apply" if a.apply else "dry_run", "locked": locked, "skip_reason": skip_reason,
+        "backed_off_scopes": sorted(backed_off), "scopes_scanned": len(scopes), "scopes_planned": len(plan),
         "swap_headroom_mib": round(swap_hr / MIB, 1), "planned_reclaim_mib": round(planned_mib, 1),
         "scope_ram_freed_mib": round(scope_freed_mib, 1), "actual_ram_freed_mib": round(scope_freed_mib, 1),
         "host_mem_available_delta_mib": round(host_avail_delta_mib, 1),

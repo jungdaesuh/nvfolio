@@ -3158,6 +3158,88 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             )
             self.assertNotEqual(p_bad_sw.returncode, 0)
             self.assertIn("invalid PRE_VM_SWAPPINESS", p_bad_sw.stderr)
+    def test_f1_need_gate_scope_fraction_cap_and_refault_backoff(self) -> None:
+        """Finding 1: MemAvailable%/host-PSI need gate, per-scope anon% cap, and refault exponential backoff."""
+        sc_a = cr.ScopeInfo("tmux-spawn-a.scope", Path("/fake/a"), 1024 * cr.MIB, 1000 * cr.MIB, 0, 0.1, ("zsh",), False, 0.0)
+        sc_b = cr.ScopeInfo("tmux-spawn-b.scope", Path("/fake/b"), 820 * cr.MIB, 800 * cr.MIB, 0, 0.1, ("zsh",), False, 0.0)
+        # High MemAvailable (60 GiB / 128 GiB = 46.9%) at 0% PSI -> skipped when trigger_mem_avail_pct=25.0.
+        snap_plenty = cr.MemSnapshot(128 * cr.GIB, 60 * cr.GIB, 64 * cr.GIB, 50 * cr.GIB, 0.0)
+        plan_skip, _ = cr.build_reclaim_plan([sc_a, sc_b], snap_plenty, trigger_mem_avail_pct=25.0)
+        self.assertEqual(plan_skip, [], "must skip reclaim when MemAvailable >= trigger_mem_avail_pct")
+
+        # Same high MemAvailable but host PSI >= trigger_host_psi_avg10 (0.5) while < max_host_psi (1.0) -> triggers.
+        snap_psi = cr.MemSnapshot(128 * cr.GIB, 60 * cr.GIB, 64 * cr.GIB, 50 * cr.GIB, 0.6)
+        plan_psi, _ = cr.build_reclaim_plan(
+            [sc_a], snap_psi, trigger_mem_avail_pct=25.0, trigger_host_psi_avg10=0.5, max_host_psi_avg10=1.0,
+        )
+        self.assertEqual(len(plan_psi), 1)
+
+        # Low MemAvailable (20 GiB / 128 GiB = 15.6%) + 25% per-scope cap -> caps 1000 MiB scope to 250 MiB.
+        snap_low = cr.MemSnapshot(128 * cr.GIB, 20 * cr.GIB, 64 * cr.GIB, 50 * cr.GIB, 0.0)
+        plan_cap, _ = cr.build_reclaim_plan([sc_a], snap_low, trigger_mem_avail_pct=25.0, max_scope_reclaim_pct=25.0)
+        self.assertEqual(len(plan_cap), 1)
+        self.assertEqual(plan_cap[0].request_bytes, 250 * cr.MIB)
+
+        # Refault/zswpin bounce detection & exponential backoff doubling + symlink refusal on state file.
+        sc_bounce = cr.ScopeInfo(
+            "tmux-spawn-bounce.scope", Path("/fake/b"), 640 * cr.MIB, 600 * cr.MIB, 0, 0.1, ("agy",), False, 0.0,
+            None, None, refault_anon_pages=5000, zswpin_pages=25000,
+        )
+        prev = {
+            "tmux-spawn-bounce.scope": {
+                "ts": 1000.0, "reclaimed_bytes": 200 * cr.MIB,
+                "refault_anon_pages": 1000, "zswpin_pages": 1000,
+                "backoff_runs": 0, "backoff_until_ts": 0.0,
+            }
+        }
+        # Bounced = (4000 + 24000) * 4 KiB = 109.375 MiB >= 25% of 200 MiB -> backoff #1 = 600s!
+        skipped1, st1 = cr.evaluate_refault_backoff(
+            [sc_bounce], prev, now_ts=1600.0, refault_bounce_pct=25.0, base_backoff_sec=600.0, max_backoff_sec=3600.0,
+        )
+        self.assertIn("tmux-spawn-bounce.scope", skipped1)
+        self.assertEqual(st1["tmux-spawn-bounce.scope"]["backoff_runs"], 1)
+        self.assertEqual(st1["tmux-spawn-bounce.scope"]["backoff_until_ts"], 2200.0)
+
+        # Still inside cooldown at t=2000 -> remains skipped.
+        skipped_mid, _ = cr.evaluate_refault_backoff([sc_bounce], st1, now_ts=2000.0)
+        self.assertIn("tmux-spawn-bounce.scope", skipped_mid)
+
+        # Cooldown expired at t=2300 with new reclaim & another bounce -> backoff_runs=2 (1200s).
+        st1["tmux-spawn-bounce.scope"]["reclaimed_bytes"] = 200 * cr.MIB
+        sc_bounce2 = cr.ScopeInfo(
+            "tmux-spawn-bounce.scope", Path("/fake/b"), 640 * cr.MIB, 600 * cr.MIB, 0, 0.1, ("agy",), False, 0.0,
+            None, None, refault_anon_pages=5000, zswpin_pages=45000,
+        )
+        skipped2, st2 = cr.evaluate_refault_backoff(
+            [sc_bounce2], st1, now_ts=2300.0, refault_bounce_pct=25.0, base_backoff_sec=600.0, max_backoff_sec=3600.0,
+        )
+        self.assertIn("tmux-spawn-bounce.scope", skipped2)
+        self.assertEqual(st2["tmux-spawn-bounce.scope"]["backoff_runs"], 2)
+        self.assertEqual(st2["tmux-spawn-bounce.scope"]["backoff_until_ts"], 3500.0)
+
+        # State file persistence round-trip + symlink refusal + CLI early skip without discovery sleep.
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "state.json"
+            cr.save_refault_state(sf, st2)
+            loaded = cr.load_refault_state(sf)
+            self.assertEqual(loaded["tmux-spawn-bounce.scope"]["backoff_runs"], 2)
+
+            sym = Path(td) / "state_link.json"
+            sym.symlink_to(sf)
+            with self.assertRaises(OSError):
+                cr.save_refault_state(sym, st2)
+
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(cr, "read_mem_snapshot", return_value=snap_plenty),
+                mock.patch.object(cr, "discover_tmux_scopes", side_effect=AssertionError("must not discover when above trigger")),
+                mock.patch("sys.stdout", out_buf),
+            ):
+                rc = cr.main(["--dry-run", "--json", "--trigger-mem-avail-pct", "25"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertEqual(payload["skip_reason"], "mem_available_above_trigger")
+            self.assertEqual(payload["scopes_scanned"], 0)
 
 
 def dataclasses_replace_path(sc: cr.ScopeInfo, new_path: Path) -> cr.ScopeInfo:
