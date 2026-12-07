@@ -3217,6 +3217,21 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
         self.assertEqual(st2["tmux-spawn-bounce.scope"]["backoff_runs"], 2)
         self.assertEqual(st2["tmux-spawn-bounce.scope"]["backoff_until_ts"], 3500.0)
 
+        # Stale reclaim record older than refault_window_sec expires cleanly instead of false-backing off (N4).
+        stale_prev = {
+            "tmux-spawn-bounce.scope": {
+                "ts": 1000.0, "reclaimed_bytes": 200 * cr.MIB,
+                "refault_anon_pages": 1000, "zswpin_pages": 1000,
+                "backoff_runs": 2, "backoff_until_ts": 0.0,
+            }
+        }
+        skipped_stale, st_stale = cr.evaluate_refault_backoff(
+            [sc_bounce2], stale_prev, now_ts=1000.0 + 3600.0, refault_window_sec=1800.0,
+        )
+        self.assertNotIn("tmux-spawn-bounce.scope", skipped_stale)
+        self.assertEqual(st_stale["tmux-spawn-bounce.scope"]["backoff_runs"], 0)
+        self.assertEqual(st_stale["tmux-spawn-bounce.scope"]["reclaimed_bytes"], 0)
+
         # State file persistence round-trip + symlink refusal + CLI early skip without discovery sleep.
         with tempfile.TemporaryDirectory() as td:
             sf = Path(td) / "state.json"

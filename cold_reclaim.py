@@ -63,7 +63,7 @@ MAX_CHUNK_MIB, MAX_SAMPLE_SEC = 64.0, 60.0
 DEFAULT_IDLE_CPU_PCT, DEFAULT_MIN_ANON_MIB, DEFAULT_KEEP_WARM_MIB = 0.5, 128.0, 96.0
 DEFAULT_MAX_RECLAIM_GIB, DEFAULT_MIN_SWAP_FREE_GIB, DEFAULT_CHUNK_MIB, DEFAULT_MAX_PSI_AVG10 = 2.5, 3.0, 64.0, 1.0
 DEFAULT_MAX_SCOPE_RECLAIM_PCT, DEFAULT_REFAULT_BOUNCE_PCT = 100.0, 25.0
-DEFAULT_BASE_BACKOFF_SEC, DEFAULT_MAX_BACKOFF_SEC = 600.0, 21600.0
+DEFAULT_BASE_BACKOFF_SEC, DEFAULT_MAX_BACKOFF_SEC, DEFAULT_REFAULT_WINDOW_SEC = 600.0, 21600.0, 1800.0
 _MAX_PERSISTENT_SCOPE_FDS = 256
 
 
@@ -616,11 +616,13 @@ def evaluate_refault_backoff(
     refault_bounce_pct: float = DEFAULT_REFAULT_BOUNCE_PCT,
     base_backoff_sec: float = DEFAULT_BASE_BACKOFF_SEC,
     max_backoff_sec: float = DEFAULT_MAX_BACKOFF_SEC,
+    refault_window_sec: float = DEFAULT_REFAULT_WINDOW_SEC,
 ) -> tuple[frozenset[str], dict[str, dict[str, float | int]]]:
     """Identify scopes currently in backoff or bouncing refaults >= refault_bounce_pct and update state."""
     _check_float("refault_bounce_pct", refault_bounce_pct, max_val=100.0)
     _check_float("base_backoff_sec", base_backoff_sec, allow_zero=False)
     _check_float("max_backoff_sec", max_backoff_sec, allow_zero=False)
+    _check_float("refault_window_sec", refault_window_sec, allow_zero=False)
     now = time.time() if now_ts is None else _check_float("now_ts", now_ts)
     updated: dict[str, dict[str, float | int]] = {k: dict(v) for k, v in prev_state.items()}
     skipped: set[str] = set()
@@ -632,6 +634,16 @@ def evaluate_refault_backoff(
             skipped.add(sc.name)
             continue
         rec_b = int(entry.get("reclaimed_bytes", 0))
+        prev_ts = float(entry.get("ts", 0.0))
+        if rec_b > 0 and prev_ts > 0.0 and (now - prev_ts) > refault_window_sec:
+            # Stale reclaim record (e.g., after long idle period above need-gate): expire without penalizing.
+            entry["reclaimed_bytes"] = 0
+            entry["backoff_runs"] = 0
+            entry["backoff_until_ts"] = 0.0
+            entry["refault_anon_pages"] = sc.refault_anon_pages
+            entry["zswpin_pages"] = sc.zswpin_pages
+            entry["ts"] = now
+            continue
         if rec_b > 0:
             d_refault = max(0, sc.refault_anon_pages - int(entry.get("refault_anon_pages", 0)))
             d_zswpin = max(0, sc.zswpin_pages - int(entry.get("zswpin_pages", 0)))
@@ -809,6 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--refault-bounce-pct", type=float, default=DEFAULT_REFAULT_BOUNCE_PCT, help="Refault+zswpin bounce threshold %% triggering exponential backoff (default: 25).")
     p.add_argument("--base-backoff-sec", type=float, default=DEFAULT_BASE_BACKOFF_SEC, help="Initial backoff duration in seconds on refault bounce (default: 600).")
     p.add_argument("--max-backoff-sec", type=float, default=DEFAULT_MAX_BACKOFF_SEC, help="Maximum backoff duration in seconds (default: 21600).")
+    p.add_argument("--refault-window-sec", type=float, default=DEFAULT_REFAULT_WINDOW_SEC, help="Max age (s) of a prior reclaim record before expiring stale refaults (default: 1800).")
     p.add_argument("--allow-no-psi", action="store_true", help="Allow missing memory.pressure (treated as 0.0 with warning).")
     p.add_argument("--protect", action="append", default=[], metavar="COMM", help="Additional process comm(s) to protect (repeatable or comma-separated; also reads NVFOLIO_PROTECT_COMMS).")
     p.add_argument("--lock-file", type=Path, default=None, help="Exclusive flock file path.")
@@ -847,6 +860,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _check_float("refault_bounce_pct", a.refault_bounce_pct, max_val=100.0)
         _check_float("base_backoff_sec", a.base_backoff_sec, allow_zero=False)
         _check_float("max_backoff_sec", a.max_backoff_sec, allow_zero=False)
+        _check_float("refault_window_sec", a.refault_window_sec, allow_zero=False)
         _scaled_bytes("min_anon_mib", a.min_anon_mib, MIB)
         _scaled_bytes("keep_warm_mib", a.keep_warm_mib, MIB)
         _scaled_bytes("max_reclaim_gib", a.max_reclaim_gib, GIB)
@@ -886,6 +900,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     refault_bounce_pct=a.refault_bounce_pct,
                     base_backoff_sec=a.base_backoff_sec,
                     max_backoff_sec=a.max_backoff_sec,
+                    refault_window_sec=a.refault_window_sec,
                 )
     except DiscoveryError as exc:
         return _emit_cli_error(exc)
