@@ -1967,6 +1967,111 @@ static void test_16_f3_pool_release_orders_slot_reuse(const char *test_dir) {
     printf("[PASS] Test 16 (Finding 3): pool_release & pool_release_on_stream order clean slot reuse after reader kernels\n");
 }
 
+/* ---------- Test 17 (N1): Per-Slot Release Events Prevent Cross-Slot Head-of-Line Stall ---------- */
+
+__global__ static void long_reader_ns_kernel(const uint64_t *buf, uint64_t wait_ns,
+                                             unsigned long long *sink) {
+    uint64_t t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    uint64_t now = t0;
+    while (now - t0 < wait_ns) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    }
+    *sink = buf[0];
+}
+
+static void test_17_n1_per_slot_release_no_hol_stall(const char *test_dir) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/nvfolio_cuda_t17_no_hol.bin", test_dir);
+    unlink(path);
+
+    const size_t page_size = 65536u;
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_paths[0] = path;
+    cfg.num_backing_files = 1;
+    cfg.num_pages = 4;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = 2;
+    cfg.queue_depth = 16;
+    cfg.staging_slots = 4;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0 && ctx != NULL, "T17 create failed");
+
+    uint64_t *d_buf = NULL;
+    unsigned long long *d_sink = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_buf, page_size));
+    CHECK_CUDA(cudaMalloc((void **)&d_sink, sizeof(*d_sink)));
+    CHECK_CUDA(cudaMemset(d_buf, 0x5A, page_size));
+
+    /* Warm up long_reader_ns_kernel before timed measurement so lazy CUDA module load cannot mask a stall. */
+    long_reader_ns_kernel<<<1, 1>>>((const uint64_t *)d_buf, 10000ULL, d_sink);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    cudaStream_t sa = NULL, sb = NULL;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&sa, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&sb, cudaStreamNonBlocking));
+
+    double max_reuse_s = 0.0, max_plain_s = 0.0;
+    for (int round = 0; round < 2; round++) {
+        void *p0 = NULL, *p1 = NULL, *p0b = NULL, *p2 = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0) == 0, "T17 acquire(0) failed");
+        /* Launch a 400 ms reader on page 0 on stream sa and release stream-ordered. */
+        long_reader_ns_kernel<<<1, 1, 0, sa>>>((const uint64_t *)p0, 400000000ULL, d_sink);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, sa) == 0, "T17 release(0, sa) failed");
+
+        /* Page 1 runs a trivial fast kernel on stream sb, releases, and completes immediately. */
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 1, 0, &p1) == 0, "T17 acquire(1) failed");
+        long_reader_ns_kernel<<<1, 1, 0, sb>>>((const uint64_t *)p1, 1000ULL, d_sink);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 1, sb) == 0, "T17 release(1, sb) failed");
+        CHECK_CUDA(cudaStreamSynchronize(sb));
+
+        /* Touch page 0 so page 1 is LRU victim while page 0's 400 ms reader is still running. */
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 0, &p0b) == 0, "T17 reacquire(0) failed");
+        CHECK_COND(nvfolio_cuda_pool_release_on_stream(ctx, 0, sa) == 0, "T17 rerelease(0, sa) failed");
+
+        /* Reuse page 1's slot for page 2: MUST NOT wait behind stream sa's 400 ms job! */
+        double t0 = now_sec();
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 2, 0, &p2) == 0 && p2 == p1,
+                   "T17 acquire(2) failed or did not reuse page 1's slot");
+        double reuse_s = now_sec() - t0;
+        if (reuse_s > max_reuse_s) max_reuse_s = reuse_s;
+
+        /* Plain load of page 3 MUST ALSO NOT stall behind stream sa! */
+        nvfolio_cuda_xfer_t lx = {3, d_buf};
+        nvfolio_cuda_batch_t *lb = NULL;
+        double t1 = now_sec();
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, &lx, 1, 0, &lb) == 0, "T17 submit_load(3) failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, lb) == 0, "T17 wait_batch(3) failed");
+        double plain_s = now_sec() - t1;
+        nvfolio_cuda_release_batch(ctx, lb);
+        if (plain_s > max_plain_s) max_plain_s = plain_s;
+
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, 2) == 0, "T17 release(2) failed");
+        CHECK_CUDA(cudaStreamSynchronize(sa));
+
+        CHECK_COND(reuse_s < 0.15,
+                   "T17 FAIL (round=%d): unrelated slot reuse stalled behind 400ms job (%.3f s)!",
+                   round, reuse_s);
+        CHECK_COND(plain_s < 0.15,
+                   "T17 FAIL (round=%d): unrelated plain load stalled behind 400ms job (%.3f s)!",
+                   round, plain_s);
+    }
+
+    CHECK_CUDA(cudaStreamDestroy(sa));
+    CHECK_CUDA(cudaStreamDestroy(sb));
+    CHECK_CUDA(cudaFree(d_sink));
+    CHECK_CUDA(cudaFree(d_buf));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 17 (N1): per-slot release events isolate unrelated loads from 400ms reader "
+           "(max_reuse=%.1f ms, max_plain=%.1f ms)\n",
+           max_reuse_s * 1e3, max_plain_s * 1e3);
+}
+
 int main(int argc, char **argv) {
     const char *test_dir = resolve_test_dir(argc, argv);
 
@@ -1999,6 +2104,7 @@ int main(int argc, char **argv) {
     test_14_2c_internal_pin_isolation(test_dir);
     test_15_f2_pool_flush_preserves_dirty_while_pinned(test_dir);
     test_16_f3_pool_release_orders_slot_reuse(test_dir);
+    test_17_n1_per_slot_release_no_hol_stall(test_dir);
 
     CHECK_CUDA(cudaDeviceReset());
     printf("ALL nvfolio-cuda TESTS PASSED\n");
