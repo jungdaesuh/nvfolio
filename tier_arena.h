@@ -138,8 +138,9 @@ void tier_arena_get_stats(tier_arena_t *arena, tier_arena_stats_t *out_stats);
 
 /* Submit an async explicit prefetch batch for page_indices[0..count-1] without blocking on I/O.
  * Validates all indices (< num_pages) upfront, deduplicates repeats, and works in MOVE & COPY.
- * If out_batch != NULL, returns a refcounted handle to poll/wait/release; if NULL, fire-and-forget.
- * Returns 0 on success or negative -errno (-EINVAL, -ENOMEM, -ECANCELED). */
+ * If out_batch != NULL, returns 0 with a handle (wait/poll reports -ECANCELED if any shard closed
+ * mid-submit) or -ECANCELED (*out_batch = NULL) if shutting down; if NULL (fire-and-forget), returns
+ * -ECANCELED if shutting down or any target shard is closed. Returns 0 or -errno (-EINVAL/-ENOMEM/-ECANCELED). */
 int tier_arena_prefetch_batch(tier_arena_t *a,
                               const uint64_t *page_indices,
                               size_t count,

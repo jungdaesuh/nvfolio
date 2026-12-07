@@ -2682,7 +2682,11 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
 
             t0 = time.monotonic()
             with mock.patch.object(os, "open", side_effect=_counting_open):
-                scopes = cr.discover_tmux_scopes(app, sample_sec=1.5, proc_root=proc)
+                scopes = cr.discover_tmux_scopes(
+                    app, sample_sec=1.5, proc_root=proc,
+                    keep_warm_mib=cr.DEFAULT_KEEP_WARM_MIB,
+                    protected_comms=cr.DEFAULT_PROTECTED_COMMS,
+                )
             elapsed_s = time.monotonic() - t0
             print(
                 f"\n  [BENCH cold_reclaim 60-scope 0-eligible] wall={elapsed_s * 1000.0:.2f} ms "
@@ -2707,6 +2711,8 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             t1 = time.monotonic()
             scopes_excl = cr.discover_tmux_scopes(
                 app, sample_sec=1.5, self_scope_name="/user.slice/tmux-spawn-self.scope", proc_root=proc,
+                keep_warm_mib=cr.DEFAULT_KEEP_WARM_MIB,
+                protected_comms=cr.DEFAULT_PROTECTED_COMMS,
             )
             elapsed_excl = time.monotonic() - t1
             self.assertLess(elapsed_excl, 0.2, f"self+protected 0-eligible scan took {elapsed_excl:.3f}s")
@@ -2736,6 +2742,8 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             ):
                 scopes_mix = cr.discover_tmux_scopes(
                     app, sample_sec=0.05, self_scope_name="/user.slice/tmux-spawn-self.scope", proc_root=proc,
+                    keep_warm_mib=cr.DEFAULT_KEEP_WARM_MIB,
+                    protected_comms=cr.DEFAULT_PROTECTED_COMMS,
                 )
             self.assertEqual(len(scopes_mix), n_small + 4)
             # Persistent dir_fd proof: even the 2 eligible scopes sampled across sleep were opened ONCE!
@@ -2754,7 +2762,11 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             sym_scope = app / "tmux-spawn-zzz-evil.scope"
             os.symlink(decoy_dir, sym_scope)
             with self.assertRaises(cr.DiscoveryError) as cm_dir_sym:
-                cr.discover_tmux_scopes(app, sample_sec=1.5, proc_root=proc)
+                cr.discover_tmux_scopes(
+                    app, sample_sec=1.5, proc_root=proc,
+                    keep_warm_mib=cr.DEFAULT_KEEP_WARM_MIB,
+                    protected_comms=cr.DEFAULT_PROTECTED_COMMS,
+                )
             self.assertEqual(cm_dir_sym.exception.errno, errno.ELOOP)
             self.assertEqual(_fd_count(), fds_start, "FD leak when symlinked scope triggered ELOOP after open cand_fds!")
             sym_scope.unlink()
@@ -2766,9 +2778,57 @@ elif cmd in ("modinfo", "modprobe", "filefrag"):
             (target_small / "memory.current").unlink()
             os.symlink(decoy_mem, target_small / "memory.current")
             with self.assertRaises(cr.DiscoveryError) as cm_file_sym:
-                cr.discover_tmux_scopes(app, sample_sec=1.5, proc_root=proc)
+                cr.discover_tmux_scopes(
+                    app, sample_sec=1.5, proc_root=proc,
+                    keep_warm_mib=cr.DEFAULT_KEEP_WARM_MIB,
+                    protected_comms=cr.DEFAULT_PROTECTED_COMMS,
+                )
             self.assertEqual(cm_file_sym.exception.errno, errno.ELOOP)
             self.assertEqual(_fd_count(), fds_start, "FD leak after memory.current symlink ELOOP!")
+
+    def test_f5_discover_defaults_preserve_full_probe_compat(self) -> None:
+        """F-5 monotonicity: default discover_tmux_scopes() populates full telemetry without opt-in pre-filter stubbing."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "app.slice"
+            proc = root / "proc"
+            app.mkdir()
+            proc.mkdir()
+            (proc / "501").mkdir()
+            (proc / "501" / "comm").write_text("agy\n")
+            (proc / "502").mkdir()
+            (proc / "502" / "comm").write_text("python3\n")
+
+            _populate_scope(
+                app / "tmux-spawn-small80.scope",
+                mem_bytes=80 * cr.MIB, anon_bytes=70 * cr.MIB, swap_bytes=5 * cr.MIB, pids=(501,),
+            )
+            _populate_scope(
+                app / "tmux-spawn-py300.scope",
+                mem_bytes=300 * cr.MIB, anon_bytes=280 * cr.MIB, swap_bytes=12 * cr.MIB, pids=(502,),
+            )
+            _populate_scope(
+                app / "tmux-spawn-big250.scope",
+                mem_bytes=250 * cr.MIB, anon_bytes=220 * cr.MIB, swap_bytes=8 * cr.MIB, pids=(501,),
+            )
+
+            scopes = cr.discover_tmux_scopes(app, sample_sec=0.01, proc_root=proc)
+            by_name = {s.name: s for s in scopes}
+            self.assertEqual(by_name["tmux-spawn-small80.scope"].anon_bytes, 70 * cr.MIB)
+            self.assertEqual(by_name["tmux-spawn-small80.scope"].swap_current_bytes, 5 * cr.MIB)
+            self.assertEqual(by_name["tmux-spawn-small80.scope"].comms, ("agy",))
+            self.assertEqual(by_name["tmux-spawn-py300.scope"].anon_bytes, 280 * cr.MIB)
+            self.assertEqual(by_name["tmux-spawn-py300.scope"].swap_current_bytes, 12 * cr.MIB)
+            self.assertEqual(by_name["tmux-spawn-py300.scope"].comms, ("python3",))
+
+            plan, _ = cr.build_reclaim_plan(
+                scopes, _snap(20.0),
+                keep_warm_mib=32.0, min_anon_mib=32.0, protected_comms=(),
+            )
+            self.assertEqual(
+                sorted(it.scope.name for it in plan),
+                ["tmux-spawn-big250.scope", "tmux-spawn-py300.scope", "tmux-spawn-small80.scope"],
+            )
 
     def test_p3s3_generative_5_point_partition_guard_property_suite(self) -> None:
         """120 randomized trials each for rollback & apply 5-point partition guards in lib_swap_migration.sh + mutation gates."""

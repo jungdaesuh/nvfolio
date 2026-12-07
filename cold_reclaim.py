@@ -367,17 +367,20 @@ def _probe_scope_at(
 def discover_tmux_scopes(
     app_slice_dir: Path, sample_sec: float = 1.5, self_scope_name: str | None = None,
     proc_root: Path = Path("/proc"), *, allow_no_psi: bool = False,
-    keep_warm_mib: float = DEFAULT_KEEP_WARM_MIB,
-    protected_comms: Iterable[str] = DEFAULT_PROTECTED_COMMS,
+    keep_warm_mib: float | None = None,
+    protected_comms: Iterable[str] | None = None,
 ) -> list[ScopeInfo]:
     """Discover real (non-symlink) tmux-spawn-*.scope cgroups and measure CPU% + PSI.
 
-    Opens each scope directory once with O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW and pre-filters
-    self, <= keep_warm_mib, and protected scopes before sleeping sample_sec.
+    Opens each scope directory once with O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW. When
+    keep_warm_mib or protected_comms is explicitly provided (as in main()),
+    pre-filters self, <= keep_warm_mib, and protected scopes before sleeping sample_sec;
+    when both are omitted (None), performs full telemetry probing for backward compatibility.
     """
     _check_float("sample_sec", sample_sec, allow_zero=False, max_val=MAX_SAMPLE_SEC)
-    keep_warm_b = _scaled_bytes("keep_warm_mib", keep_warm_mib, MIB)
-    protected = frozenset(protected_comms)
+    keep_warm_b = _scaled_bytes("keep_warm_mib", keep_warm_mib, MIB) if keep_warm_mib is not None else None
+    protected = frozenset(protected_comms) if protected_comms is not None else frozenset()
+    prefilter_enabled = (keep_warm_b is not None) or (protected_comms is not None)
     self_parts = Path(self_scope_name).parts if self_scope_name else ()
     try:
         with contextlib.ExitStack() as stack:
@@ -404,14 +407,16 @@ def discover_tmux_scopes(
                     try:
                         sfd = _open_child_dir_fd(afd, name, scope_path)
                         is_self = name in self_parts
-                        mem = _nonneg_int((_read_nofollow(sfd, "memory.current") or "").strip(), "memory.current")
-                        if is_self or mem <= keep_warm_b:
-                            prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, (), is_self, 0.0, None, None))
-                            continue
-                        comms = _read_scope_comms(sfd, proc_root, _get_proc_fd)
-                        if protected and any(_is_protected(c, protected) for c in comms):
-                            prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, comms, False, 0.0, None, None))
-                            continue
+                        if prefilter_enabled:
+                            mem = _nonneg_int((_read_nofollow(sfd, "memory.current") or "").strip(), "memory.current")
+                            if is_self or (keep_warm_b is not None and mem <= keep_warm_b):
+                                prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, (), is_self, 0.0, None, None))
+                                continue
+                            if protected:
+                                comms = _read_scope_comms(sfd, proc_root, _get_proc_fd)
+                                if any(_is_protected(c, protected) for c in comms):
+                                    prefiltered.append(ScopeInfo(name, scope_path, mem, 0, 0, 0.0, comms, False, 0.0, None, None))
+                                    continue
                         u0 = _kv_int(_read_nofollow(sfd, "cpu.stat") or "", "usage_usec")
                         if u0 is None:
                             probe_errors += 1
@@ -463,7 +468,7 @@ def discover_tmux_scopes(
                         else:
                             elapsed_u = max((t1 - u0_mono) * 1_000_000.0, 1.0)
                             cpu_pct = max(0.0, (cpu_a - before_u) / elapsed_u * 100.0)
-                            sampled.append(ScopeInfo(name, scope_path, mem, anon, swap, cpu_pct, comms, False, psi, cpu_a, t1))
+                            sampled.append(ScopeInfo(name, scope_path, mem, anon, swap, cpu_pct, comms, name in self_parts, psi, cpu_a, t1))
                     except (FileNotFoundError, ProcessLookupError, ValueError):
                         probe_errors += 1
                     except OSError as exc:

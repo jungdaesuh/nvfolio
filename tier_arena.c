@@ -41,6 +41,7 @@ typedef enum {
 
 typedef enum {
     CMD_NONE = 0, CMD_STOP, CMD_EVICT_ALL, CMD_RESET_STATS, CMD_GET_STATS, CMD_SNAPSHOT_HOTSET,
+    CMD_SYNC_BUDGET,
 } mgr_cmd_t;
 
 #define TAG_WRITE_BIT    (1ULL << 63)
@@ -181,6 +182,7 @@ typedef struct tier_shard {
     uint64_t *cmd_hot_out;
     size_t cmd_hot_cap;
     size_t cmd_hot_cnt;
+    uint64_t cmd_budget_out;
     tier_arena_stats_t stats;
 } tier_shard_t;
 
@@ -2114,7 +2116,7 @@ static void enforce_budget(tier_shard_t *sh, uint64_t target_max, uint64_t prot,
     uint64_t errs_before = sh->stats.io_errors;
     uint32_t err_retries = 0;
     uint64_t goal = target_max;
-    if (sh->engine == TIER_ENGINE_MOVE && !for_evict_all && target_max > 0 &&
+    if (sh->engine == TIER_ENGINE_MOVE && !for_evict_all && !sh->batch_active_head && target_max > 0 &&
         sh->l1_budget_pages >= 32u && sh->resident_pages > target_max) {
         uint64_t hyst = sh->l1_budget_pages / 16u;
         if (hyst < 4u) hyst = 4u;
@@ -3731,6 +3733,7 @@ static int handle_ctrl_cmd(tier_shard_t *sh) {
 
     int cmd_res = 0;
     size_t hot_cnt = 0;
+    uint64_t budget_out = 0;
     if (op == CMD_EVICT_ALL) {
         cmd_res = evict_everything(sh);
         if (sh->persist_on_stop) {
@@ -3749,6 +3752,10 @@ static int handle_ctrl_cmd(tier_shard_t *sh) {
         predictor_get_stats(sh->pred, &out->pred_stats);
     } else if (op == CMD_SNAPSHOT_HOTSET && hot_out) {
         hot_cnt = shard_collect_hotset(sh, hot_out, hot_cap);
+    } else if (op == CMD_SYNC_BUDGET) {
+        shard_apply_budget_handoff(sh);
+        budget_out = (sh->l1_budget_pages > sh->ghost_nonres_pages)
+                         ? (sh->l1_budget_pages - sh->ghost_nonres_pages) : 0u;
     } else if (op == CMD_STOP) {
         batch_cancel_all(sh, -ECANCELED);
         if (sh->persist_on_stop) {
@@ -3766,7 +3773,7 @@ static int handle_ctrl_cmd(tier_shard_t *sh) {
     shard_check_invariants(sh);
 
     pthread_mutex_lock(&sh->ctrl_mu);
-    sh->cmd_rc = cmd_res; sh->cmd_done = 1; sh->cmd_hot_cnt = hot_cnt;
+    sh->cmd_rc = cmd_res; sh->cmd_done = 1; sh->cmd_hot_cnt = hot_cnt; sh->cmd_budget_out = budget_out;
     if (op == CMD_STOP) sh->mgr_dead = 1;
     pthread_cond_broadcast(&sh->ctrl_cv);
     pthread_mutex_unlock(&sh->ctrl_mu);
@@ -3855,6 +3862,22 @@ static int send_shard_snapshot_hotset(tier_shard_t *sh, uint64_t *out, size_t ca
     int rc = (!sh->cmd_done && sh->mgr_dead) ? -EIO : sh->cmd_rc;
     if (out_cnt) *out_cnt = (rc == 0) ? sh->cmd_hot_cnt : 0;
     sh->cmd_op = CMD_NONE; sh->cmd_hot_out = NULL; sh->cmd_hot_cap = 0; sh->cmd_hot_cnt = 0;
+    pthread_cond_broadcast(&sh->ctrl_cv);
+    pthread_mutex_unlock(&sh->ctrl_mu);
+    return rc;
+}
+
+static int send_shard_sync_budget(tier_shard_t *sh, uint64_t *out_usable) {
+    pthread_mutex_lock(&sh->ctrl_mu);
+    while (sh->cmd_op != CMD_NONE && !sh->mgr_dead) pthread_cond_wait(&sh->ctrl_cv, &sh->ctrl_mu);
+    if (!sh->mgr_started || sh->mgr_dead) { pthread_mutex_unlock(&sh->ctrl_mu); return -ESHUTDOWN; }
+    sh->cmd_op = CMD_SYNC_BUDGET; sh->cmd_done = 0; sh->cmd_stats_out = NULL;
+    sh->cmd_hot_out = NULL; sh->cmd_hot_cap = 0; sh->cmd_hot_cnt = 0; sh->cmd_budget_out = 0;
+    shard_signal_cmd_efd(sh);
+    while (!sh->cmd_done && !sh->mgr_dead) pthread_cond_wait(&sh->ctrl_cv, &sh->ctrl_mu);
+    int rc = (!sh->cmd_done && sh->mgr_dead) ? -EIO : sh->cmd_rc;
+    if (out_usable) *out_usable = (rc == 0) ? sh->cmd_budget_out : 0u;
+    sh->cmd_op = CMD_NONE; sh->cmd_budget_out = 0;
     pthread_cond_broadcast(&sh->ctrl_cv);
     pthread_mutex_unlock(&sh->ctrl_mu);
     return rc;
@@ -4364,6 +4387,7 @@ int tier_arena_prefetch_batch(tier_arena_t *a,
     for (size_t i = 0; i < count; i++) {
         if (page_indices[i] >= a->num_pages) return -EINVAL;
     }
+    if (atomic_load_explicit(&a->shutting_down, memory_order_acquire)) return -ECANCELED;
     if (count == 0) {
         if (!out_batch) return 0;
         return alloc_prefetch_batch(a, 0u, 1u, out_batch);
@@ -4421,6 +4445,7 @@ int tier_arena_prefetch_batch(tier_arena_t *a,
     }
     free(sorted);
 
+    int any_closed = 0;
     for (uint32_t s = 0; s < K; s++) {
         if (!jobs[s]) continue;
         tier_shard_t *sh = a->shards[s];
@@ -4433,14 +4458,18 @@ int tier_arena_prefetch_batch(tier_arena_t *a,
         }
         pthread_mutex_unlock(&sh->batch_mu);
         if (closed) {
+            any_closed = 1;
             batch_account_done(b, (uint64_t)jobs[s]->count, -ECANCELED, 1);
             batch_job_free(jobs[s]);
         } else {
             shard_signal_cmd_efd(sh);
         }
     }
-    if (out_batch) *out_batch = b;
-    return 0;
+    if (out_batch) {
+        *out_batch = b;
+        return 0;
+    }
+    return any_closed ? -ECANCELED : 0;
 }
 
 int tier_arena_poll_batch(tier_arena_t *a, tier_prefetch_batch_t *batch) {
@@ -4519,12 +4548,157 @@ void tier_arena_release_batch(tier_arena_t *a, tier_prefetch_batch_t *batch) {
     }
 }
 
+static inline uint32_t arena_page_shard(const tier_arena_t *a, uint64_t g_pg) {
+    for (uint32_t s = 0; s < a->num_shards; s++) {
+        const tier_shard_t *sh = a->shards[s];
+        if (g_pg >= sh->pg_start && g_pg < sh->pg_start + sh->num_pages) return s;
+    }
+    return 0;
+}
+
+/* Distribute *rem_pool fairly across shards up to caps[s] in O(K^2) time. */
+static void waterfill_budget(uint64_t *tgt, const uint64_t *caps, uint32_t K, uint64_t *rem_pool) {
+    while (*rem_pool > 0) {
+        uint32_t active = 0;
+        uint64_t min_gap = UINT64_MAX;
+        for (uint32_t s = 0; s < K; s++) {
+            if (tgt[s] < caps[s]) {
+                uint64_t gap = caps[s] - tgt[s];
+                if (gap < min_gap) min_gap = gap;
+                active++;
+            }
+        }
+        if (active == 0) break;
+        uint64_t step = *rem_pool / (uint64_t)active;
+        if (step == 0) {
+            for (uint32_t s = 0; s < K && *rem_pool > 0; s++) {
+                if (tgt[s] < caps[s]) { tgt[s]++; (*rem_pool)--; }
+            }
+            break;
+        }
+        if (step > min_gap) step = min_gap;
+        for (uint32_t s = 0; s < K; s++) {
+            if (tgt[s] < caps[s]) { tgt[s] += step; *rem_pool -= step; }
+        }
+    }
+}
+
+/* Pre-rebalance dynamic multi-shard L1 budgets toward hot-to-cold demand and synchronously
+ * query each shard's usable L1 budget (after donor->borrower 2-phase credit handoff). */
+static int warm_pre_rebalance_and_sync(tier_arena_t *a, const idx_pos_t *pairs, size_t u_cnt,
+                                       uint64_t usable[TIER_ARENA_MAX_SHARDS]) {
+    uint32_t K = a->num_shards;
+    for (uint32_t s = 0; s < TIER_ARENA_MAX_SHARDS; s++) usable[s] = 0;
+
+    if (K > 1u && a->dynamic_lending_enabled) {
+        pthread_mutex_lock(&a->rebal_mu);
+        if (atomic_load_explicit(&a->shutting_down, memory_order_acquire)) {
+            pthread_mutex_unlock(&a->rebal_mu);
+            return -ECANCELED;
+        }
+        uint64_t cur_tgt[TIER_ARENA_MAX_SHARDS] = {0};
+        uint64_t res_cap[TIER_ARENA_MAX_SHARDS] = {0};
+        uint64_t tgt_cap[TIER_ARENA_MAX_SHARDS] = {0};
+        uint64_t max_cap[TIER_ARENA_MAX_SHARDS] = {0};
+        uint64_t new_tgt[TIER_ARENA_MAX_SHARDS] = {0};
+        uint64_t seen[TIER_ARENA_MAX_SHARDS] = {0};
+        uint64_t sum_min = 0;
+        for (uint32_t s = 0; s < K; s++) {
+            cur_tgt[s] = atomic_load_explicit(&a->shards[s]->l1_budget_target, memory_order_relaxed);
+            uint64_t cur_res = atomic_load_explicit(&a->shards[s]->rebal_resident, memory_order_relaxed);
+            uint64_t np_s = a->shards[s]->num_pages;
+            max_cap[s] = np_s;
+            tgt_cap[s] = (cur_tgt[s] < np_s) ? cur_tgt[s] : np_s;
+            res_cap[s] = (cur_res < tgt_cap[s]) ? cur_res : tgt_cap[s];
+            new_tgt[s] = a->shards[s]->l1_budget_min;
+            sum_min += new_tgt[s];
+        }
+        uint64_t rem_pool = (a->total_l1_budget_pages > sum_min)
+                                ? (a->total_l1_budget_pages - sum_min) : 0u;
+
+        /* 1. Allocate spare credits strictly in hot-to-cold order across all shards. */
+        for (size_t i = 0; i < u_cnt && rem_pool > 0; i++) {
+            uint32_t s = arena_page_shard(a, pairs[i].pg);
+            seen[s]++;
+            if (seen[s] > new_tgt[s] && new_tgt[s] < max_cap[s]) {
+                new_tgt[s]++;
+                rem_pool--;
+            }
+        }
+        /* 2. Preserve already-resident pages, then restore prior targets, then shard capacity. */
+        waterfill_budget(new_tgt, res_cap, K, &rem_pool);
+        waterfill_budget(new_tgt, tgt_cap, K, &rem_pool);
+        waterfill_budget(new_tgt, max_cap, K, &rem_pool);
+
+        uint64_t total_xfer = 0;
+        for (uint32_t s = 0; s < K; s++) {
+            if (new_tgt[s] > cur_tgt[s]) total_xfer += (new_tgt[s] - cur_tgt[s]);
+        }
+        if (total_xfer > 0) {
+            /* Publish decreased donor targets before increased borrower targets (sum <= total always). */
+            for (uint32_t s = 0; s < K; s++)
+                if (new_tgt[s] <= cur_tgt[s])
+                    atomic_store_explicit(&a->shards[s]->l1_budget_target, new_tgt[s], memory_order_release);
+            for (uint32_t s = 0; s < K; s++)
+                if (new_tgt[s] > cur_tgt[s])
+                    atomic_store_explicit(&a->shards[s]->l1_budget_target, new_tgt[s], memory_order_release);
+            atomic_fetch_add_explicit(&a->rebalance_transfers, total_xfer, memory_order_relaxed);
+            a->rebal_last_ns = monotonic_ns();
+            for (uint32_t s = 0; s < K; s++)
+                atomic_store_explicit(&a->shards[s]->rebal_misses, 0u, memory_order_relaxed);
+        }
+#ifdef MEMTIER_DEBUG_INVARIANTS
+        {
+            uint64_t sum_tgt = 0;
+            for (uint32_t s = 0; s < K; s++) {
+                if (new_tgt[s] < a->shards[s]->l1_budget_min || new_tgt[s] > a->shards[s]->num_pages) {
+                    fprintf(stderr, "INVARIANT FAIL: warm target s=%u tgt=%llu bounds=[%llu,%llu]\n",
+                            s, (unsigned long long)new_tgt[s],
+                            (unsigned long long)a->shards[s]->l1_budget_min,
+                            (unsigned long long)a->shards[s]->num_pages);
+                    abort();
+                }
+                sum_tgt += new_tgt[s];
+            }
+            if (sum_tgt != a->total_l1_budget_pages) {
+                fprintf(stderr, "INVARIANT FAIL: warm target sum=%llu != total=%llu\n",
+                        (unsigned long long)sum_tgt, (unsigned long long)a->total_l1_budget_pages);
+                abort();
+            }
+        }
+#endif
+        pthread_mutex_unlock(&a->rebal_mu);
+
+        /* Pass 1: sync all shards so every donor evicts excess pages and deposits credits. */
+        for (uint32_t s = 0; s < K; s++) {
+            int src = send_shard_sync_budget(a->shards[s], &usable[s]);
+            if (src != 0) return (src == -ESHUTDOWN) ? -ECANCELED : src;
+        }
+        /* Pass 2: sync borrowers whose Pass-1 usable budget was below target so they claim credits. */
+        for (uint32_t s = 0; s < K; s++) {
+            uint64_t tgt_s = atomic_load_explicit(&a->shards[s]->l1_budget_target, memory_order_acquire);
+            if (usable[s] < tgt_s) {
+                int src = send_shard_sync_budget(a->shards[s], &usable[s]);
+                if (src != 0) return (src == -ESHUTDOWN) ? -ECANCELED : src;
+            }
+        }
+        return 0;
+    }
+
+    for (uint32_t s = 0; s < K; s++) {
+        int src = send_shard_sync_budget(a->shards[s], &usable[s]);
+        if (src != 0) return (src == -ESHUTDOWN) ? -ECANCELED : src;
+    }
+    return 0;
+}
+
 static int warm_pages_internal(tier_arena_t *a, const uint64_t *page_indices, size_t count, size_t *out_warmed) {
     if (out_warmed) *out_warmed = 0;
     if (!a || (count > 0 && !page_indices)) return -EINVAL;
     for (size_t i = 0; i < count; i++) {
         if (page_indices[i] >= a->num_pages) return -EINVAL;
     }
+    if (atomic_load_explicit(&a->shutting_down, memory_order_acquire)) return -ECANCELED;
     if (count == 0) return 0;
     if (count > SIZE_MAX / sizeof(idx_pos_t)) return -ENOMEM;
 
@@ -4539,15 +4713,31 @@ static int warm_pages_internal(tier_arena_t *a, const uint64_t *page_indices, si
     }
     qsort(pairs, u_cnt, sizeof(idx_pos_t), cmp_idx_pos_by_pos);
 
-    size_t warm_cnt = u_cnt;
-    if (warm_cnt > (size_t)a->total_l1_budget_pages) warm_cnt = (size_t)a->total_l1_budget_pages;
-    uint64_t *warm_list = malloc(warm_cnt * sizeof(uint64_t));
-    if (!warm_list) { free(pairs); return -ENOMEM; }
-    for (size_t i = 0; i < warm_cnt; i++) warm_list[i] = pairs[i].pg;
+    uint64_t usable[TIER_ARENA_MAX_SHARDS];
+    int rc = warm_pre_rebalance_and_sync(a, pairs, u_cnt, usable);
+    if (rc != 0) { free(pairs); return rc; }
+
+    size_t max_cap = (size_t)a->total_l1_budget_pages;
+    if (u_cnt < max_cap) max_cap = u_cnt;
+    uint64_t *warm_list = (max_cap > 0) ? malloc(max_cap * sizeof(uint64_t)) : NULL;
+    if (max_cap > 0 && !warm_list) { free(pairs); return -ENOMEM; }
+
+    /* Select hottest pages per shard strictly bounded by each shard's post-sync usable L1 budget. */
+    uint64_t picked[TIER_ARENA_MAX_SHARDS] = {0};
+    size_t warm_cnt = 0;
+    for (size_t i = 0; i < u_cnt && warm_cnt < max_cap; i++) {
+        uint64_t pg = pairs[i].pg;
+        uint32_t s = arena_page_shard(a, pg);
+        if (picked[s] < usable[s]) {
+            warm_list[warm_cnt++] = pg;
+            picked[s]++;
+        }
+    }
     free(pairs);
+    if (warm_cnt == 0) { free(warm_list); return 0; }
 
     tier_prefetch_batch_t *b = NULL;
-    int rc = tier_arena_prefetch_batch(a, warm_list, warm_cnt, &b);
+    rc = tier_arena_prefetch_batch(a, warm_list, warm_cnt, &b);
     free(warm_list);
     if (rc != 0) return rc;
     rc = tier_arena_wait_batch(a, b, UINT64_MAX);
@@ -4585,16 +4775,36 @@ static uint32_t crc32_ieee_update(uint32_t crc, const uint8_t *buf, size_t len) 
     return ~crc;
 }
 
-static int open_parent_dir_fd(const char *path) {
+/* Split path into an opened parent directory fd and validated basename (rejecting trailing '/', '.', '..'). */
+static int split_parent_and_base(const char *path, int *out_dir_fd, const char **out_base) {
+    *out_dir_fd = -1;
+    *out_base = NULL;
+    if (!path || path[0] == '\0') return -EINVAL;
+    size_t plen = strlen(path);
+    if (path[plen - 1u] == '/') return -EINVAL;
+
     const char *slash = strrchr(path, '/');
-    if (!slash) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (slash == path) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    size_t dlen = (size_t)(slash - path);
-    if (dlen >= PATH_MAX) { errno = ENAMETOOLONG; return -1; }
-    char dir[PATH_MAX];
-    memcpy(dir, path, dlen);
-    dir[dlen] = '\0';
-    return open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const char *base = slash ? (slash + 1) : path;
+    if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) return -EINVAL;
+    if (strlen(base) + 40u > (size_t)NAME_MAX) return -ENAMETOOLONG;
+
+    int dir_fd = -1;
+    if (!slash) {
+        dir_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else if (slash == path) {
+        dir_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen >= PATH_MAX) return -ENAMETOOLONG;
+        char dir[PATH_MAX];
+        memcpy(dir, path, dlen);
+        dir[dlen] = '\0';
+        dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (dir_fd < 0) return -errno;
+    *out_dir_fd = dir_fd;
+    *out_base = base;
+    return 0;
 }
 
 static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
@@ -4631,22 +4841,22 @@ static int fsync_retry(int fd) {
 
 int tier_arena_save_hotset(tier_arena_t *a, const char *path) {
     static _Atomic uint64_t tmp_seq = 0;
-    if (!a || !path || path[0] == '\0') return -EINVAL;
-    size_t plen = strlen(path);
-    if (path[plen - 1u] == '/') return -EISDIR;
-    if (plen + 40u >= PATH_MAX) return -ENAMETOOLONG;
+    if (!a) return -EINVAL;
+    int dir_fd = -1;
+    const char *base = NULL;
+    int sp_rc = split_parent_and_base(path, &dir_fd, &base);
+    if (sp_rc != 0) return sp_rc;
 
     struct stat st;
-    if (lstat(path, &st) == 0) {
-        if (S_ISLNK(st.st_mode)) return -ELOOP;
-        if (S_ISDIR(st.st_mode)) return -EISDIR;
-        if (!S_ISREG(st.st_mode)) return -EINVAL;
+    if (fstatat(dir_fd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(st.st_mode)) { close(dir_fd); return -ELOOP; }
+        if (S_ISDIR(st.st_mode)) { close(dir_fd); return -EISDIR; }
+        if (!S_ISREG(st.st_mode)) { close(dir_fd); return -EINVAL; }
     } else if (errno != ENOENT) {
-        return -errno;
+        int e = -errno;
+        close(dir_fd);
+        return e;
     }
-
-    int dir_fd = open_parent_dir_fd(path);
-    if (dir_fd < 0) return -errno;
 
     uint32_t K = a->num_shards;
     size_t cap = (size_t)a->total_l1_budget_pages;
@@ -4699,14 +4909,14 @@ int tier_arena_save_hotset(tier_arena_t *a, const char *path) {
     put_le32(wire + 12, crc);
     free(merged);
 
-    char tmp_path[PATH_MAX];
+    char tmp_base[NAME_MAX + 1];
     int fd = -1;
     for (int tries = 0; tries < 16; tries++) {
         uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1u, memory_order_relaxed);
-        int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
-                          path, (long)getpid(), (unsigned long long)seq);
-        if (pn < 0 || (size_t)pn >= sizeof(tmp_path)) { rc = -ENAMETOOLONG; break; }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        int pn = snprintf(tmp_base, sizeof(tmp_base), "%s.tmp.%ld.%llu",
+                          base, (long)getpid(), (unsigned long long)seq);
+        if (pn < 0 || (size_t)pn >= sizeof(tmp_base)) { rc = -ENAMETOOLONG; break; }
+        fd = openat(dir_fd, tmp_base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) break;
         if (errno != EEXIST) { rc = -errno; break; }
     }
@@ -4718,10 +4928,16 @@ int tier_arena_save_hotset(tier_arena_t *a, const char *path) {
         int cl_rc = close(fd);
         if (rc == 0 && cl_rc != 0) rc = -errno;
         if (rc == 0) {
-            if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) rc = -ELOOP;
-            else if (rename(tmp_path, path) != 0) rc = -errno;
+            if (fstatat(dir_fd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (S_ISLNK(st.st_mode)) rc = -ELOOP;
+                else if (S_ISDIR(st.st_mode)) rc = -EISDIR;
+                else if (!S_ISREG(st.st_mode)) rc = -EINVAL;
+            } else if (errno != ENOENT) {
+                rc = -errno;
+            }
+            if (rc == 0 && renameat(dir_fd, tmp_base, dir_fd, base) != 0) rc = -errno;
         }
-        if (rc != 0) (void)unlink(tmp_path);
+        if (rc != 0) (void)unlinkat(dir_fd, tmp_base, 0);
         else {
             int d_rc = fsync_retry(dir_fd);
             if (d_rc != 0 && d_rc != -EINVAL) rc = d_rc;
@@ -4736,7 +4952,7 @@ int tier_arena_warm_from_hotset(tier_arena_t *a, const char *path, size_t *out_w
     if (out_warmed) *out_warmed = 0;
     if (!a || !path || path[0] == '\0') return -EINVAL;
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -errno;
 
     struct stat st;
@@ -4800,3 +5016,17 @@ int tier_arena_warm_from_hotset(tier_arena_t *a, const char *path, size_t *out_w
     if (rc == 0 && out_warmed) *out_warmed = warmed;
     return rc;
 }
+
+#ifdef MEMTIER_DEBUG_INVARIANTS
+void tier_arena_debug_close_shard_batches(tier_arena_t *a, uint32_t shard_id) {
+    if (!a || shard_id >= a->num_shards || !a->shards[shard_id]) return;
+    pthread_mutex_lock(&a->shards[shard_id]->batch_mu);
+    a->shards[shard_id]->batch_closed = 1;
+    pthread_mutex_unlock(&a->shards[shard_id]->batch_mu);
+}
+
+void tier_arena_debug_set_shutting_down(tier_arena_t *a, int v) {
+    if (!a) return;
+    atomic_store_explicit(&a->shutting_down, v, memory_order_release);
+}
+#endif

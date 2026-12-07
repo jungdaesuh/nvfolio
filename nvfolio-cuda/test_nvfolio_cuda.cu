@@ -2,10 +2,14 @@
 
 #include <cuda_runtime.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -838,6 +842,494 @@ static void test_7_cufile(const char *test_dir) {
 }
 #endif
 
+/* ---------- Test 8 (F-3): Load Error Must Drain H2D DMA Before Return ---------- */
+
+static void test_8_f3_load_error_dma_drain(const char *test_dir) {
+    const uint64_t num_pages = 256;
+    const uint64_t valid_pages = 224;
+    const size_t page_size = 65536;
+    const size_t total_bytes = (size_t)num_pages * page_size; /* 16 MiB */
+
+    char path[512];
+    make_test_path(path, sizeof(path), test_dir, "t8_f3_drain");
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = path;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.staging_slots = 32;
+    cfg.queue_depth = 64;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0, "F-3 create failed");
+
+    uint64_t *d_buf = NULL;
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_buf, total_bytes));
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    cudaStream_t user_stream = NULL;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&user_stream, cudaStreamNonBlocking));
+
+    nvfolio_cuda_xfer_t *xfers = (nvfolio_cuda_xfer_t *)malloc(num_pages * sizeof(*xfers));
+    CHECK_COND(xfers != NULL, "F-3 malloc xfers failed");
+    for (uint64_t i = 0; i < num_pages; i++) {
+        xfers[i].page_idx = i;
+        xfers[i].dev_ptr = (uint8_t *)d_buf + (size_t)i * page_size;
+    }
+
+    /* Seed full backing file with gen=111, then truncate so pages >= valid_pages hit EOF. */
+    launch_fill(d_buf, num_pages, page_size, 0, 111ULL, (cudaStream_t)0);
+    nvfolio_cuda_batch_t *b = NULL;
+    CHECK_COND(nvfolio_cuda_submit_store(ctx, xfers, num_pages, &b) == 0, "F-3 seed store failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, b) == 0, "F-3 seed wait failed");
+    nvfolio_cuda_release_batch(ctx, b);
+
+    CHECK_COND(truncate(path, (off_t)(valid_pages * page_size)) == 0,
+               "F-3 truncate failed: %s", strerror(errno));
+
+    for (int trial = 0; trial < 10; trial++) {
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, xfers, num_pages, 0, &b) == 0,
+                   "F-3 trial %d submit_load failed", trial);
+        int wrc = nvfolio_cuda_wait_batch(ctx, b);
+        nvfolio_cuda_release_batch(ctx, b);
+        CHECK_COND(wrc == -EIO, "F-3 trial %d expected -EIO on truncated read, got %d", trial, wrc);
+
+        /* Immediately reuse exact same dev_ptr on an independent stream; undrained H2D DMA
+         * would overwrite trial_gen bytes with gen=111. */
+        uint64_t trial_gen = 2000ULL + (uint64_t)trial;
+        launch_fill(d_buf, num_pages, page_size, 0, trial_gen, user_stream);
+        CHECK_CUDA(cudaStreamSynchronize(user_stream));
+        usleep(1000);
+        CHECK_CUDA(cudaMemsetAsync(d_errs, 0, sizeof(*d_errs), user_stream));
+        launch_verify(d_buf, num_pages, page_size, 0, trial_gen, d_errs, user_stream);
+        unsigned long long h_errs = 0ULL;
+        CHECK_CUDA(cudaMemcpyAsync(&h_errs, d_errs, sizeof(h_errs),
+                                   cudaMemcpyDeviceToHost, user_stream));
+        CHECK_CUDA(cudaStreamSynchronize(user_stream));
+        CHECK_COND(h_errs == 0ULL,
+                   "F-3 trial %d: %llu clobbered 64-bit words after load error return",
+                   trial, h_errs);
+    }
+
+    /* Confirm staging ring & h2d_stream remain healthy for subsequent valid loads. */
+    CHECK_COND(nvfolio_cuda_submit_load(ctx, xfers, valid_pages, 0, &b) == 0,
+               "F-3 post-error healthy load submit failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, b) == 0, "F-3 post-error healthy load wait failed");
+    nvfolio_cuda_release_batch(ctx, b);
+
+    CHECK_CUDA(cudaMemsetAsync(d_errs, 0, sizeof(*d_errs), user_stream));
+    launch_verify(d_buf, valid_pages, page_size, 0, 111ULL, d_errs, user_stream);
+    unsigned long long h_errs = 0ULL;
+    CHECK_CUDA(cudaMemcpyAsync(&h_errs, d_errs, sizeof(h_errs),
+                               cudaMemcpyDeviceToHost, user_stream));
+    CHECK_CUDA(cudaStreamSynchronize(user_stream));
+    CHECK_COND(h_errs == 0ULL, "F-3 post-error healthy load verify had %llu mismatches", h_errs);
+
+    nvfolio_cuda_stats_t st;
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st) == 0, "F-3 stats failed");
+    CHECK_COND(st.io_errors >= 10, "F-3 expected >= 10 io_errors, got %" PRIu64, st.io_errors);
+
+    free(xfers);
+    CHECK_CUDA(cudaStreamDestroy(user_stream));
+    CHECK_CUDA(cudaFree(d_errs));
+    CHECK_CUDA(cudaFree(d_buf));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 8 (F-3): Load error drains H2D DMA (0 clobbered bytes across 10 trials)\n");
+}
+
+/* ---------- Test 9 (F-1): pool_warm Target Hot Window Preservation ---------- */
+
+static void test_9_f1_pool_warm_hot_window(const char *test_dir) {
+    const uint64_t num_pages = 16;
+    const uint64_t pool_pages = 4;
+    const size_t page_size = 65536;
+
+    char path[512];
+    make_test_path(path, sizeof(path), test_dir, "t9_f1_warm");
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = path;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = pool_pages;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0, "F-1 create failed");
+
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    /* Seed all 16 backing pages with gen=50. */
+    {
+        uint64_t *d_init = NULL;
+        CHECK_CUDA(cudaMalloc((void **)&d_init, (size_t)num_pages * page_size));
+        launch_fill(d_init, num_pages, page_size, 0, 50ULL, (cudaStream_t)0);
+        nvfolio_cuda_xfer_t xfers[16];
+        for (uint64_t p = 0; p < num_pages; p++) {
+            xfers[p].page_idx = p;
+            xfers[p].dev_ptr = (uint8_t *)d_init + (size_t)p * page_size;
+        }
+        nvfolio_cuda_batch_t *b = NULL;
+        CHECK_COND(nvfolio_cuda_submit_store(ctx, xfers, num_pages, &b) == 0, "F-1 seed store failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b) == 0, "F-1 seed wait failed");
+        nvfolio_cuda_release_batch(ctx, b);
+        CHECK_CUDA(cudaFree(d_init));
+    }
+
+    /* (a) Warm-on-warm: calling pool_warm({0..7}, 8) twice on a 4-slot pool must keep {0..3}
+     * with 0 evictions and 0 loads on the 2nd call, plus 4/4 hits. */
+    const uint64_t hot8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    CHECK_COND(nvfolio_cuda_pool_warm(ctx, hot8, 8) == 0, "F-1 first pool_warm failed");
+
+    nvfolio_cuda_stats_t st0, st1, st2;
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st0) == 0, "F-1 stats0 failed");
+    CHECK_COND(nvfolio_cuda_pool_warm(ctx, hot8, 8) == 0, "F-1 second pool_warm failed");
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st1) == 0, "F-1 stats1 failed");
+    CHECK_COND(st1.pool_evictions == st0.pool_evictions,
+               "F-1 warm-on-warm evicted %" PRIu64 " pages (expected 0)",
+               st1.pool_evictions - st0.pool_evictions);
+    CHECK_COND(st1.loads_submitted == st0.loads_submitted,
+               "F-1 warm-on-warm submitted %" PRIu64 " loads (expected 0)",
+               st1.loads_submitted - st0.loads_submitted);
+
+    /* Duplicate entries before capping must still resolve to top-4 unique {0,1,2,3}. */
+    const uint64_t dup_hot[8] = {0, 0, 1, 1, 2, 2, 3, 4};
+    CHECK_COND(nvfolio_cuda_pool_warm(ctx, dup_hot, 8) == 0, "F-1 dup pool_warm failed");
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st1) == 0, "F-1 stats1b failed");
+    CHECK_COND(st1.pool_evictions == st0.pool_evictions && st1.loads_submitted == st0.loads_submitted,
+               "F-1 duplicate-prefixed warm should incur 0 evictions and 0 loads");
+
+    CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+    for (uint64_t p = 0; p < 4; p++) {
+        void *ptr = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, p, 0, &ptr) == 0 && ptr != NULL,
+                   "F-1 acquire %" PRIu64 " failed", p);
+        launch_verify((const uint64_t *)ptr, 1, page_size, p, 50ULL, d_errs, (cudaStream_t)0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, p) == 0, "F-1 release %" PRIu64 " failed", p);
+    }
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st2) == 0, "F-1 stats2 failed");
+    CHECK_COND(st2.pool_hits - st1.pool_hits == 4 && st2.pool_misses == st1.pool_misses,
+               "F-1 warm-on-warm expected 4/4 hits (hits+=%" PRIu64 ", misses+=%" PRIu64 ")",
+               st2.pool_hits - st1.pool_hits, st2.pool_misses - st1.pool_misses);
+
+    /* (b) Partial overlap with dirty page 0 sitting at LRU tail (oldest resident slot!). */
+    void *p0 = NULL;
+    CHECK_COND(nvfolio_cuda_pool_acquire(ctx, 0, 1, &p0) == 0 && p0 != NULL, "F-1 dirty acquire p0 failed");
+    launch_fill((uint64_t *)p0, 1, page_size, 0, 77ULL, (cudaStream_t)0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "F-1 dirty release p0 failed");
+
+    /* Push page 0 to LRU tail by loading cold clean pages 10, 11, 12. */
+    for (uint64_t p = 10; p <= 12; p++) {
+        void *ptr = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, p, 0, &ptr) == 0 && ptr != NULL,
+                   "F-1 load cold %" PRIu64 " failed", p);
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, p) == 0, "F-1 release cold %" PRIu64 " failed", p);
+    }
+
+    nvfolio_cuda_stats_t st_b0, st_b1, st_b2, st_b3;
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_b0) == 0, "F-1 stats b0 failed");
+
+    const uint64_t overlap5[5] = {0, 1, 2, 3, 4};
+    CHECK_COND(nvfolio_cuda_pool_warm(ctx, overlap5, 5) == 0, "F-1 overlap pool_warm failed");
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_b1) == 0, "F-1 stats b1 failed");
+
+    CHECK_COND(st_b1.pool_dirty_writebacks == st_b0.pool_dirty_writebacks,
+               "F-1 overlap evicted/wrote back dirty page 0 (wb+=%" PRIu64 ")",
+               st_b1.pool_dirty_writebacks - st_b0.pool_dirty_writebacks);
+    CHECK_COND(st_b1.loads_submitted - st_b0.loads_submitted == 3,
+               "F-1 overlap expected exactly 3 loads ({1,2,3}), got %" PRIu64,
+               st_b1.loads_submitted - st_b0.loads_submitted);
+    CHECK_COND(st_b1.pool_evictions - st_b0.pool_evictions == 3,
+               "F-1 overlap expected 3 evictions ({10,11,12}), got %" PRIu64,
+               st_b1.pool_evictions - st_b0.pool_evictions);
+
+    CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+    for (uint64_t p = 0; p < 4; p++) {
+        void *ptr = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, p, 0, &ptr) == 0 && ptr != NULL,
+                   "F-1 overlap acquire %" PRIu64 " failed", p);
+        uint64_t want_gen = (p == 0) ? 77ULL : 50ULL;
+        launch_verify((const uint64_t *)ptr, 1, page_size, p, want_gen, d_errs, (cudaStream_t)0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, p) == 0, "F-1 overlap release %" PRIu64 " failed", p);
+    }
+    unsigned long long h_errs = 0ULL;
+    CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+    CHECK_COND(h_errs == 0ULL, "F-1 overlap data verification had %llu mismatches", h_errs);
+
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_b2) == 0, "F-1 stats b2 failed");
+    CHECK_COND(st_b2.pool_hits - st_b1.pool_hits == 4 && st_b2.pool_misses == st_b1.pool_misses,
+               "F-1 overlap expected 4/4 hits (hits+=%" PRIu64 ", misses+=%" PRIu64 ")",
+               st_b2.pool_hits - st_b1.pool_hits, st_b2.pool_misses - st_b1.pool_misses);
+
+    CHECK_COND(nvfolio_cuda_pool_flush(ctx) == 0, "F-1 pool_flush failed");
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_b3) == 0, "F-1 stats b3 failed");
+    CHECK_COND(st_b3.pool_dirty_writebacks == st_b0.pool_dirty_writebacks + 1,
+               "F-1 expected dirty page 0 to flush once (wb+=%" PRIu64 ")",
+               st_b3.pool_dirty_writebacks - st_b0.pool_dirty_writebacks);
+
+    /* (c) Joining pre-existing POOL_SLOT_LOADING pages inside the target hot window. */
+    nvfolio_cuda_stats_t st_c0, st_c1, st_c2;
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_c0) == 0, "F-1 stats c0 failed");
+    const uint64_t pf2[2] = {4, 5};
+    nvfolio_cuda_batch_t *b_pf = NULL;
+    CHECK_COND(nvfolio_cuda_pool_prefetch_async(ctx, pf2, 2, &b_pf) == 0,
+               "F-1 prefetch_async {4,5} failed");
+    const uint64_t warm_join[5] = {4, 5, 6, 7, 8};
+    CHECK_COND(nvfolio_cuda_pool_warm(ctx, warm_join, 5) == 0,
+               "F-1 pool_warm joining in-flight {4,5} failed");
+    nvfolio_cuda_release_batch(ctx, b_pf);
+
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_c1) == 0, "F-1 stats c1 failed");
+    CHECK_COND(st_c1.loads_submitted - st_c0.loads_submitted == 4,
+               "F-1 in-flight join expected 4 total loads ({4,5,6,7}), got %" PRIu64,
+               st_c1.loads_submitted - st_c0.loads_submitted);
+
+    for (uint64_t p = 4; p < 8; p++) {
+        void *ptr = NULL;
+        CHECK_COND(nvfolio_cuda_pool_acquire(ctx, p, 0, &ptr) == 0 && ptr != NULL,
+                   "F-1 join acquire %" PRIu64 " failed", p);
+        CHECK_COND(nvfolio_cuda_pool_release(ctx, p) == 0, "F-1 join release %" PRIu64 " failed", p);
+    }
+    CHECK_COND(nvfolio_cuda_get_stats(ctx, &st_c2) == 0, "F-1 stats c2 failed");
+    CHECK_COND(st_c2.pool_hits - st_c1.pool_hits == 4 && st_c2.pool_misses == st_c1.pool_misses,
+               "F-1 join expected 4/4 hits (hits+=%" PRIu64 ", misses+=%" PRIu64 ")",
+               st_c2.pool_hits - st_c1.pool_hits, st_c2.pool_misses - st_c1.pool_misses);
+
+    CHECK_CUDA(cudaFree(d_errs));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 9 (F-1): pool_warm hot-window cap (warm-on-warm + dirty overlap + in-flight join)\n");
+}
+
+/* ---------- Test 10 (F-4): Transactional create() Rollback on VRAM OOM ---------- */
+
+static void test_10_f4_create_oom_transactional(const char *test_dir) {
+    const size_t page_size = 65536;
+    const uint64_t impossible_pool_pages = 16777216ULL; /* 1 TiB -> guaranteed -ENOMEM on cudaMalloc */
+    const size_t sentinel_len = 12345u;
+
+    char sentinel_path[512], new_path[512];
+    make_test_path(sentinel_path, sizeof(sentinel_path), test_dir, "t10_f4_sentinel");
+    make_test_path(new_path, sizeof(new_path), test_dir, "t10_f4_new");
+    unlink(sentinel_path);
+    unlink(new_path);
+
+    /* (a) unlink_on_close=1 with pre-existing sentinel file: OOM must NOT truncate or unlink it. */
+    uint8_t *want = (uint8_t *)malloc(sentinel_len);
+    uint8_t *got = (uint8_t *)malloc(sentinel_len);
+    CHECK_COND(want != NULL && got != NULL, "F-4 malloc sentinel buffers failed");
+    for (size_t i = 0; i < sentinel_len; i++) {
+        want[i] = (uint8_t)((i * 37u + 19u) & 0xffu);
+    }
+
+    int fd = open(sentinel_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK_COND(fd >= 0, "F-4 create sentinel file failed: %s", strerror(errno));
+    size_t written = 0;
+    while (written < sentinel_len) {
+        ssize_t w = write(fd, want + written, sentinel_len - written);
+        CHECK_COND(w > 0, "F-4 write sentinel failed");
+        written += (size_t)w;
+    }
+    CHECK_COND(close(fd) == 0, "F-4 close sentinel failed");
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = sentinel_path;
+    cfg.num_pages = 16;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = impossible_pool_pages;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = (nvfolio_cuda_t *)0x1;
+    int rc = nvfolio_cuda_create(&cfg, &ctx);
+    CHECK_COND(rc == -ENOMEM && ctx == NULL,
+               "F-4(a) expected -ENOMEM & NULL ctx, got rc=%d ctx=%p", rc, (void *)ctx);
+
+    struct stat st;
+    CHECK_COND(stat(sentinel_path, &st) == 0,
+               "F-4(a) pre-existing sentinel file was unlinked on OOM!");
+    CHECK_COND((size_t)st.st_size == sentinel_len,
+               "F-4(a) sentinel size changed from %zu to %lld!", sentinel_len, (long long)st.st_size);
+
+    fd = open(sentinel_path, O_RDONLY | O_CLOEXEC);
+    CHECK_COND(fd >= 0, "F-4(a) reopen sentinel failed");
+    size_t got_len = 0;
+    while (got_len < sentinel_len) {
+        ssize_t r = read(fd, got + got_len, sentinel_len - got_len);
+        CHECK_COND(r > 0, "F-4(a) read sentinel failed");
+        got_len += (size_t)r;
+    }
+    CHECK_COND(close(fd) == 0, "F-4(a) close read sentinel failed");
+    CHECK_COND(memcmp(want, got, sentinel_len) == 0, "F-4(a) sentinel bytes were modified!");
+    CHECK_COND(unlink(sentinel_path) == 0, "F-4(a) cleanup sentinel failed");
+
+    /* (b) unlink_on_close=0 with nonexistent path: OOM must clean up newly created file (ENOENT). */
+    cfg.backing_path = new_path;
+    cfg.unlink_on_close = 0;
+    ctx = (nvfolio_cuda_t *)0x1;
+    rc = nvfolio_cuda_create(&cfg, &ctx);
+    CHECK_COND(rc == -ENOMEM && ctx == NULL,
+               "F-4(b) expected -ENOMEM & NULL ctx, got rc=%d ctx=%p", rc, (void *)ctx);
+
+    errno = 0;
+    CHECK_COND(stat(new_path, &st) != 0 && errno == ENOENT,
+               "F-4(b) leaked newly created backing file on OOM (errno=%d)", errno);
+    CHECK_CUDA(cudaGetLastError());
+
+    free(want);
+    free(got);
+    printf("[PASS] Test 10 (F-4): Transactional create() preserves existing sentinel and cleans up new file on OOM\n");
+}
+
+/* ---------- Test 11 (F-8): pool_release Rejects POOL_SLOT_LOADING Without Underflow ---------- */
+
+typedef struct {
+    nvfolio_cuda_t *ctx;
+    uint64_t page_idx;
+    void *dev_ptr;
+    int rc;
+    int done;
+} f8_acquire_arg_t;
+
+static void *f8_acquire_thread(void *p) {
+    f8_acquire_arg_t *arg = (f8_acquire_arg_t *)p;
+    arg->rc = nvfolio_cuda_pool_acquire(arg->ctx, arg->page_idx, 0, &arg->dev_ptr);
+    __atomic_store_n(&arg->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_11_f8_release_during_loading(const char *test_dir) {
+    const uint64_t num_pages = 8;
+    const uint64_t valid_pages = 4;
+    const size_t page_size = 65536;
+    const size_t delay_pages = 64; /* 4 MiB direct load to keep worker busy while racing */
+
+    char path[512];
+    make_test_path(path, sizeof(path), test_dir, "t11_f8_release");
+
+    nvfolio_cuda_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.backing_path = path;
+    cfg.num_pages = num_pages;
+    cfg.page_size = page_size;
+    cfg.vram_pool_pages = 1; /* 1-slot pool: pin_count underflow permanently wedges pool with -ENOSPC */
+    cfg.staging_slots = 4;
+    cfg.queue_depth = 32;
+    cfg.unlink_on_close = 1;
+
+    nvfolio_cuda_t *ctx = NULL;
+    CHECK_COND(nvfolio_cuda_create(&cfg, &ctx) == 0, "F-8 create failed");
+
+    uint64_t *d_scratch = NULL;
+    unsigned long long *d_errs = NULL;
+    CHECK_CUDA(cudaMalloc((void **)&d_scratch, delay_pages * page_size));
+    CHECK_CUDA(cudaMalloc((void **)&d_errs, sizeof(*d_errs)));
+
+    /* Seed valid pages 0..3 with gen=99, then truncate so page 7 fails with -EIO. */
+    launch_fill(d_scratch, valid_pages, page_size, 0, 99ULL, (cudaStream_t)0);
+    nvfolio_cuda_xfer_t seed_xfers[4];
+    for (uint64_t i = 0; i < valid_pages; i++) {
+        seed_xfers[i].page_idx = i;
+        seed_xfers[i].dev_ptr = (uint8_t *)d_scratch + (size_t)i * page_size;
+    }
+    nvfolio_cuda_batch_t *b = NULL;
+    CHECK_COND(nvfolio_cuda_submit_store(ctx, seed_xfers, valid_pages, &b) == 0, "F-8 seed store failed");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, b) == 0, "F-8 seed wait failed");
+    nvfolio_cuda_release_batch(ctx, b);
+
+    CHECK_COND(truncate(path, (off_t)(valid_pages * page_size)) == 0,
+               "F-8 truncate failed: %s", strerror(errno));
+
+    nvfolio_cuda_xfer_t delay_xfers[64];
+    for (size_t i = 0; i < delay_pages; i++) {
+        delay_xfers[i].page_idx = i % valid_pages;
+        delay_xfers[i].dev_ptr = (uint8_t *)d_scratch + i * page_size;
+    }
+
+    /* Race out-of-order pool_release(7) against failing pool_acquire(7) on the 1-slot pool. */
+    uint64_t einval_hits = 0;
+    for (int attempt = 0; attempt < 8 && einval_hits == 0; attempt++) {
+        nvfolio_cuda_batch_t *b_d1 = NULL, *b_d2 = NULL;
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d1) == 0,
+                   "F-8 delay load 1 failed");
+        CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d2) == 0,
+                   "F-8 delay load 2 failed");
+
+        f8_acquire_arg_t arg;
+        memset(&arg, 0, sizeof(arg));
+        arg.ctx = ctx;
+        arg.page_idx = 7;
+
+        pthread_t thr;
+        CHECK_COND(pthread_create(&thr, NULL, f8_acquire_thread, &arg) == 0,
+                   "F-8 pthread_create failed");
+
+        while (!__atomic_load_n(&arg.done, __ATOMIC_ACQUIRE)) {
+            int rrc = nvfolio_cuda_pool_release(ctx, 7);
+            CHECK_COND(rrc != 0,
+                       "F-8 FAIL: pool_release(7) returned 0 during POOL_SLOT_LOADING!");
+            if (rrc == -EINVAL) {
+                einval_hits++;
+            } else {
+                CHECK_COND(rrc == -ENOENT, "F-8 unexpected pool_release rc=%d", rrc);
+            }
+            sched_yield();
+        }
+        CHECK_COND(pthread_join(thr, NULL) == 0, "F-8 pthread_join failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d1) == 0, "F-8 delay 1 wait failed");
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d2) == 0, "F-8 delay 2 wait failed");
+        nvfolio_cuda_release_batch(ctx, b_d1);
+        nvfolio_cuda_release_batch(ctx, b_d2);
+
+        CHECK_COND(arg.rc == -EIO && arg.dev_ptr == NULL,
+                   "F-8 expected failing acquire(7) -> -EIO, got rc=%d ptr=%p",
+                   arg.rc, arg.dev_ptr);
+    }
+    CHECK_COND(einval_hits >= 1,
+               "F-8 test failed to observe POOL_SLOT_LOADING -EINVAL (vacuous race)");
+
+    /* Subsequent acquire of page 0 on the 1-slot pool must succeed (NOT -ENOSPC!). */
+    void *ptr0 = NULL;
+    int arc = nvfolio_cuda_pool_acquire(ctx, 0, 0, &ptr0);
+    CHECK_COND(arc == 0 && ptr0 != NULL,
+               "F-8 subsequent pool_acquire(0) failed with rc=%d (pool wedged?)", arc);
+    CHECK_CUDA(cudaMemset(d_errs, 0, sizeof(*d_errs)));
+    launch_verify((const uint64_t *)ptr0, 1, page_size, 0, 99ULL, d_errs, (cudaStream_t)0);
+    unsigned long long h_errs = 0ULL;
+    CHECK_CUDA(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost));
+    CHECK_COND(h_errs == 0ULL, "F-8 page 0 verify had %llu mismatches", h_errs);
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 0) == 0, "F-8 release(0) failed");
+
+    /* Also verify pool_release rejects an unpinned prefetch slot in POOL_SLOT_LOADING. */
+    nvfolio_cuda_batch_t *b_d3 = NULL, *b_pf = NULL;
+    CHECK_COND(nvfolio_cuda_submit_load(ctx, delay_xfers, delay_pages, 0, &b_d3) == 0,
+               "F-8 delay load 3 failed");
+    uint64_t pg1 = 1;
+    CHECK_COND(nvfolio_cuda_pool_prefetch_async(ctx, &pg1, 1, &b_pf) == 0,
+               "F-8 prefetch(1) failed");
+    CHECK_COND(nvfolio_cuda_pool_release(ctx, 1) == -EINVAL,
+               "F-8 release on loading/unpinned prefetched page must return -EINVAL");
+    CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_d3) == 0, "F-8 delay 3 wait failed");
+    if (b_pf) {
+        CHECK_COND(nvfolio_cuda_wait_batch(ctx, b_pf) == 0, "F-8 prefetch(1) wait failed");
+        nvfolio_cuda_release_batch(ctx, b_pf);
+    }
+    nvfolio_cuda_release_batch(ctx, b_d3);
+
+    CHECK_CUDA(cudaFree(d_errs));
+    CHECK_CUDA(cudaFree(d_scratch));
+    nvfolio_cuda_destroy(ctx);
+    printf("[PASS] Test 11 (F-8): pool_release rejects POOL_SLOT_LOADING (einval_hits=%" PRIu64
+           ", zero underflow, 1-slot pool healthy)\n", einval_hits);
+}
+
 int main(int argc, char **argv) {
     const char *test_dir = resolve_test_dir(argc, argv);
 
@@ -861,6 +1353,10 @@ int main(int argc, char **argv) {
 #ifdef NVFOLIO_CUDA_USE_CUFILE
     test_7_cufile(test_dir);
 #endif
+    test_8_f3_load_error_dma_drain(test_dir);
+    test_9_f1_pool_warm_hot_window(test_dir);
+    test_10_f4_create_oom_transactional(test_dir);
+    test_11_f8_release_during_loading(test_dir);
 
     CHECK_CUDA(cudaDeviceReset());
     printf("ALL nvfolio-cuda TESTS PASSED\n");

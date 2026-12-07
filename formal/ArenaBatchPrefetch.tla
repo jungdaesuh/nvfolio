@@ -34,11 +34,12 @@ VARIABLES
     caller_ref,           \* [Apps -> BOOLEAN] -- caller still holds batch handle ref
     shard_pending,        \* [Shards -> [Apps -> BOOLEAN]] -- shard owns unfinished sub-batch for app
     batch_rem,            \* [Apps -> 0..2] -- remaining unfinished shard sub-batches
-    batch_ref             \* [Apps -> 0..3] -- refcount (caller_ref + pending shard refs)
+    batch_ref,            \* [Apps -> 0..3] -- refcount (caller_ref + pending shard refs)
+    batch_canceled        \* [Apps -> BOOLEAN] -- sticky -ECANCELED status from any stopped shard
 
 vars == <<budget_cur, budget_target, shared_credits, resident, rebal_left,
           destroyed, shard_stopped, app_state, app_used, caller_ref,
-          shard_pending, batch_rem, batch_ref>>
+          shard_pending, batch_rem, batch_ref, batch_canceled>>
 
 RECURSIVE SumOver(_, _)
 SumOver(S, f) ==
@@ -62,6 +63,7 @@ Init ==
     /\ shard_pending = [s \in Shards |-> [a \in Apps |-> FALSE]]
     /\ batch_rem = [a \in Apps |-> 0]
     /\ batch_ref = [a \in Apps |-> 0]
+    /\ batch_canceled = [a \in Apps |-> FALSE]
 
 \* Normal foreground demand fault installing 1 page on shard s (bounded by budget_cur[s]).
 ShardDemandInstall(s) ==
@@ -70,7 +72,7 @@ ShardDemandInstall(s) ==
     /\ resident' = [resident EXCEPT ![s] = @ + 1]
     /\ UNCHANGED <<budget_cur, budget_target, shared_credits, rebal_left,
                    destroyed, shard_stopped, app_state, app_used, caller_ref,
-                   shard_pending, batch_rem, batch_ref>>
+                   shard_pending, batch_rem, batch_ref, batch_canceled>>
 
 \* Concurrent eviction on shard s (also used by donor to shed pages down to budget_target[s]).
 ShardEvict(s) ==
@@ -79,7 +81,7 @@ ShardEvict(s) ==
     /\ resident' = [resident EXCEPT ![s] = @ - 1]
     /\ UNCHANGED <<budget_cur, budget_target, shared_credits, rebal_left,
                    destroyed, shard_stopped, app_state, app_used, caller_ref,
-                   shard_pending, batch_rem, batch_ref>>
+                   shard_pending, batch_rem, batch_ref, batch_canceled>>
 
 \* Rebalancer shifts 1 page of target budget from donor c to hot borrower h.
 \* Fixed: updates only budget_target (2-phase credit handoff).
@@ -97,7 +99,7 @@ RebalanceTargets(c, h) ==
             /\ budget_cur' = [budget_cur EXCEPT ![c] = @ - 1, ![h] = @ + 1]
        ELSE UNCHANGED budget_cur
     /\ UNCHANGED <<shared_credits, resident, destroyed, shard_stopped,
-                   app_state, app_used, caller_ref, shard_pending, batch_rem, batch_ref>>
+                   app_state, app_used, caller_ref, shard_pending, batch_rem, batch_ref, batch_canceled>>
 
 \* Phase 1 (Donor): shard s releases 1 unit of budget ONLY when resident[s] <= budget_cur[s] - 1.
 ShardDonateCredit(s) ==
@@ -107,7 +109,7 @@ ShardDonateCredit(s) ==
     /\ budget_cur' = [budget_cur EXCEPT ![s] = @ - 1]
     /\ shared_credits' = shared_credits + 1
     /\ UNCHANGED <<budget_target, resident, rebal_left, destroyed, shard_stopped,
-                   app_state, app_used, caller_ref, shard_pending, batch_rem, batch_ref>>
+                   app_state, app_used, caller_ref, shard_pending, batch_rem, batch_ref, batch_canceled>>
 
 \* Phase 2 (Borrower): shard s atomically claims 1 credit from shared_credits up to budget_target[s].
 ShardClaimCredit(s) ==
@@ -117,20 +119,29 @@ ShardClaimCredit(s) ==
     /\ shared_credits' = shared_credits - 1
     /\ budget_cur' = [budget_cur EXCEPT ![s] = @ + 1]
     /\ UNCHANGED <<budget_target, resident, rebal_left, destroyed, shard_stopped,
-                   app_state, app_used, caller_ref, shard_pending, batch_rem, batch_ref>>
+                   app_state, app_used, caller_ref, shard_pending, batch_rem, batch_ref, batch_canceled>>
 
-\* App thread submits a multi-shard prefetch batch across all shards and begins waiting.
+\* App thread submits a multi-shard prefetch batch (may race with destroy or stopped shards).
+\* Open shards enqueue pending sub-batches; already-stopped shards immediately account -ECANCELED.
 AppSubmitBatch(a) ==
-    /\ ~destroyed
     /\ ~app_used[a]
     /\ app_state[a] = "idle"
-    /\ \A s \in Shards : ~shard_stopped[s]
-    /\ app_used' = [app_used EXCEPT ![a] = TRUE]
-    /\ app_state' = [app_state EXCEPT ![a] = "waiting"]
-    /\ caller_ref' = [caller_ref EXCEPT ![a] = TRUE]
-    /\ shard_pending' = [s \in Shards |-> [shard_pending[s] EXCEPT ![a] = TRUE]]
-    /\ batch_rem' = [batch_rem EXCEPT ![a] = Cardinality(Shards)]
-    /\ batch_ref' = [batch_ref EXCEPT ![a] = 1 + Cardinality(Shards)]
+    /\ LET open == {s \in Shards : ~shard_stopped[s]}
+           n_open == Cardinality(open)
+           any_stopped == open # Shards
+       IN /\ app_used' = [app_used EXCEPT ![a] = TRUE]
+          /\ caller_ref' = [caller_ref EXCEPT ![a] = TRUE]
+          /\ batch_canceled' = [batch_canceled EXCEPT ![a] = any_stopped]
+          /\ IF n_open = 0
+             THEN /\ app_state' = [app_state EXCEPT ![a] = "done_canceled"]
+                  /\ shard_pending' = shard_pending
+                  /\ batch_rem' = [batch_rem EXCEPT ![a] = 0]
+                  /\ batch_ref' = [batch_ref EXCEPT ![a] = 1]
+             ELSE /\ app_state' = [app_state EXCEPT ![a] = "waiting"]
+                  /\ shard_pending' = [s \in Shards |->
+                                          [shard_pending[s] EXCEPT ![a] = (s \in open)]]
+                  /\ batch_rem' = [batch_rem EXCEPT ![a] = n_open]
+                  /\ batch_ref' = [batch_ref EXCEPT ![a] = 1 + n_open]
     /\ UNCHANGED <<budget_cur, budget_target, shared_credits, resident, rebal_left,
                    destroyed, shard_stopped>>
 
@@ -144,18 +155,20 @@ ShardCompleteBatchItem(s, a) ==
     /\ batch_rem' = [batch_rem EXCEPT ![a] = @ - 1]
     /\ batch_ref' = [batch_ref EXCEPT ![a] = @ - 1]
     /\ app_state' = [app_state EXCEPT ![a] =
-                        IF batch_rem[a] = 1 /\ @ = "waiting" THEN "done_ok" ELSE @]
+                        IF batch_rem[a] = 1 /\ @ = "waiting"
+                        THEN (IF batch_canceled[a] THEN "done_canceled" ELSE "done_ok")
+                        ELSE @]
     /\ UNCHANGED <<budget_cur, budget_target, shared_credits, rebal_left,
-                   destroyed, shard_stopped, app_used, caller_ref>>
+                   destroyed, shard_stopped, app_used, caller_ref, batch_canceled>>
 
-\* App releases batch handle once done (or even early while still running — refcnt stays > 0!).
+\* App releases batch handle once done OR early while still running (refcnt stays > 0 until shards finish!).
 AppReleaseBatch(a) ==
     /\ caller_ref[a]
-    /\ app_state[a] \in {"done_ok", "done_canceled"}
+    /\ app_state[a] \in {"waiting", "done_ok", "done_canceled"}
     /\ caller_ref' = [caller_ref EXCEPT ![a] = FALSE]
     /\ batch_ref' = [batch_ref EXCEPT ![a] = @ - 1]
     /\ UNCHANGED <<budget_cur, budget_target, shared_credits, resident, rebal_left,
-                   destroyed, shard_stopped, app_state, app_used, shard_pending, batch_rem>>
+                   destroyed, shard_stopped, app_state, app_used, shard_pending, batch_rem, batch_canceled>>
 
 \* Concurrent tier_arena_destroy() initiates shutdown at any time (even with pending batches!).
 InitiateDestroy ==
@@ -163,7 +176,7 @@ InitiateDestroy ==
     /\ destroyed' = TRUE
     /\ UNCHANGED <<budget_cur, budget_target, shared_credits, resident, rebal_left,
                    shard_stopped, app_state, app_used, caller_ref,
-                   shard_pending, batch_rem, batch_ref>>
+                   shard_pending, batch_rem, batch_ref, batch_canceled>>
 
 \* Shard s processes CMD_STOP: drains pending batches with -ECANCELED and wakes waiting apps.
 \* BuggyMissDestroyWake: stops shard without draining/waking waiting apps!
@@ -172,10 +185,11 @@ ShardStop(s) ==
     /\ ~shard_stopped[s]
     /\ shard_stopped' = [shard_stopped EXCEPT ![s] = TRUE]
     /\ IF BuggyMissDestroyWake
-       THEN UNCHANGED <<app_state, shard_pending, batch_rem, batch_ref>>
+       THEN UNCHANGED <<app_state, shard_pending, batch_rem, batch_ref, batch_canceled>>
        ELSE /\ shard_pending' = [shard_pending EXCEPT ![s] = [a \in Apps |-> FALSE]]
             /\ batch_rem' = [a \in Apps |-> IF shard_pending[s][a] THEN batch_rem[a] - 1 ELSE batch_rem[a]]
             /\ batch_ref' = [a \in Apps |-> IF shard_pending[s][a] THEN batch_ref[a] - 1 ELSE batch_ref[a]]
+            /\ batch_canceled' = [a \in Apps |-> batch_canceled[a] \/ shard_pending[s][a]]
             /\ app_state' = [a \in Apps |->
                                 IF shard_pending[s][a] /\ batch_rem[a] = 1 /\ app_state[a] = "waiting"
                                 THEN "done_canceled" ELSE app_state[a]]
